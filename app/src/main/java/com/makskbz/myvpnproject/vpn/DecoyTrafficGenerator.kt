@@ -148,8 +148,15 @@ object DecoyTrafficGenerator {
             // autoClose) не создаёт НОВЫЙ TCP-сокет, а оборачивает уже
             // существующий, поэтому protect() выше действует и на этот
             // TLS-канал.
-            tlsSocket = SSLSocketFactory.getDefault()
-                .createSocket(rawSocket, host, HTTPS_PORT, true)
+            //
+            // v3.9.1: КРИТИЧЕСКИЙ фикс сборки — SSLSocketFactory.getDefault()
+            // объявлен как `static SocketFactory getDefault()` (базовый
+            // класс без createSocket(Socket, String, int, boolean) — этот
+            // метод есть только в SSLSocketFactory). Без явного каста
+            // Kotlin не компилирует вызов .createSocket(...) с этой
+            // сигнатурой — падало на этапе "Build Debug APK" в CI.
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            tlsSocket = sslFactory.createSocket(rawSocket, host, HTTPS_PORT, true)
             tlsSocket.soTimeout = READ_TIMEOUT_MS
 
             val out: OutputStream = tlsSocket.getOutputStream()
