@@ -14,8 +14,8 @@ android {
         applicationId = "com.makskbz.myvpnproject"
         minSdk = 24
         targetSdk = 35
-        versionCode = 39
-        versionName = "3.8.1-vpn-kbzmax-clean-help-tab"
+        versionCode = 40
+        versionName = "3.9.0-dpi-fingerprint-decoy-traffic"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
 

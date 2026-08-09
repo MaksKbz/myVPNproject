@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 
 #include "byedpi/proxy.h"
 #include "byedpi/params.h"
@@ -55,6 +56,51 @@ typedef struct {
 
 static JniConfig g_cfg;
 
+/*
+ * v3.9 CIS-MAX: ротация TLS-фингерпринта fake-пакета — идея из статьи
+ * "Что видит DPI, и что мы попробовали у него отобрать"
+ * (habr.com/ru/articles/1068156/). Автор описывает: DPI не обязан
+ * понимать содержимое трафика, ему достаточно устойчивого паттерна —
+ * например, статичного TLS ClientHello, который наш decoy-пакет
+ * (DESYNC_FAKE) раньше отправлял АБСОЛЮТНО ОДИНАКОВЫМ на каждое новое
+ * соединение (см. tls_data[] в byedpi/packets.c — фиксированный SNI
+ * "www.wikipedia.org" и фиксированные случайные поля). Наблюдатель,
+ * который видит десятки соединений подряд с БАЙТ-В-БАЙТ идентичным
+ * decoy-ClientHello, получает как раз тот самый "устойчивый паттерн" —
+ * даже если основной (реальный) трафик уже фрагментирован.
+ *
+ * byedpi уже вендорит нужный функционал (params.h: struct desync_params
+ * fake_sni_list/fake_sni_count/fake_mod; desync.c: get_tcp_fake() —
+ * при fake_sni_count>0 выбирает случайный SNI из списка и подменяет его
+ * ТОЛЬКО в decoy-пакете через change_tls_sni(), НЕ трогая реальный
+ * ClientHello пользователя; FM_RAND рандомизирует client random/
+ * session id/key share поля через randomize_tls()) — но наш JNI-мост
+ * раньше этот функционал не задействовал вообще. Теперь:
+ *   1. fake_sni_list указывает на список популярных доменов ниже —
+ *      decoy-ClientHello на каждое новое соединение "представляется"
+ *      случайным из них, а не всегда одним и тем же wikipedia.org.
+ *   2. FM_RAND включён всегда, когда fake_enabled — client random (32
+ *      байта), session id и TLS 1.3 key share генерируются заново на
+ *      КАЖДЫЙ decoy-пакет, как у настоящего браузера на каждом новом
+ *      TLS-соединении (у него они тоже каждый раз случайны).
+ * FM_ORIG сознательно НЕ включаем — он подменяет SNI в РЕАЛЬНОМ
+ * ClientHello пользователя, что может привести к TLS-ошибке на
+ * сервере назначения (сервер получит SNI одного домена, но TCP/IP
+ * назначение — другого); это уже задача основного split/disorder/oob,
+ * а не decoy-механизма.
+ */
+static const char *g_fake_sni_pool[] = {
+    "www.google.com",
+    "www.microsoft.com",
+    "www.apple.com",
+    "www.cloudflare.com",
+    "www.wikipedia.org",
+    "www.amazon.com",
+    "www.youtube.com",
+};
+#define FAKE_SNI_POOL_SIZE (int)(sizeof(g_fake_sni_pool) / sizeof(g_fake_sni_pool[0]))
+
+
 /* Detect host default TTL so disorder/fake can restore a working value.
  * byedpi's main.c does the same via getsockopt(IP_TTL) on a dummy socket.
  * Leaving def_ttl=0 (memset) makes restore_state() set IP_TTL=0 after the
@@ -71,7 +117,27 @@ static int detect_default_ttl(void) {
     return ttl;
 }
 
+/*
+ * v3.9 CIS-MAX: без явного srand() glibc/bionic rand() детерминирован
+ * (стартует с одного и того же зерна на каждый запуск процесса) — это
+ * означало бы, что fake_sni_list-ротация (см. комментарий выше) выдаёт
+ * ОДНУ И ТУ ЖЕ последовательность SNI на каждом включении VPN, что
+ * подрывает саму идею "выглядеть непредсказуемо, как разные обычные
+ * TLS-сессии". Семя берём из time(NULL) XOR getpid() — этого достаточно
+ * для не-криптографической ротации decoy-SNI (не используется ни для
+ * какой защиты данных, только для того, чтобы разные соединения
+ * "представлялись" разными доменами).
+ */
+static void seed_rand_once(void) {
+    static int seeded = 0;
+    if (!seeded) {
+        srand((unsigned int)(time(NULL) ^ getpid()));
+        seeded = 1;
+    }
+}
+
 static void init_params(const JniConfig *cfg) {
+    seed_rand_once();
     memset(&params,    0, sizeof(params));
     memset(&fake_tls,  0, sizeof(fake_tls));
     memset(&fake_http, 0, sizeof(fake_http));
@@ -218,6 +284,16 @@ static void init_params(const JniConfig *cfg) {
             LOGE("fake_tls_init failed");
         if (fake_http_init(&fake_http) < 0)
             LOGE("fake_http_init failed");
+
+        // v3.9 CIS-MAX: ротация SNI + рандомизация decoy-ClientHello
+        // (см. комментарий у g_fake_sni_pool выше). get_tcp_fake() в
+        // byedpi/desync.c сам выбирает случайный SNI из fake_sni_list
+        // на каждый вызов (rand() % fake_sni_count) — ничего запускать
+        // по таймеру не нужно, ротация происходит естественно на каждое
+        // новое TCP-соединение.
+        dp->fake_sni_list  = g_fake_sni_pool;
+        dp->fake_sni_count = FAKE_SNI_POOL_SIZE;
+        dp->fake_mod       = FM_RAND;
     }
 
     // TLS record split (byedpi -r): splits the TLS record layer so SNI

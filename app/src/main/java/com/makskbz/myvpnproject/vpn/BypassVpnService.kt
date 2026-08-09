@@ -225,6 +225,7 @@ class BypassVpnService : VpnService(), Runnable {
         CrashLogger.checkpoint(this, "stopVpn: начало")
         monitorThread?.interrupt()
         monitorThread = null
+        try { DecoyTrafficGenerator.stop() } catch (_: Exception) {}
 
         // Шаг 1 (КРИТИЧНО первым): закрываем TUN fd — Android немедленно
         // считает VPN отключённым и гасит системный значок/уведомление,
@@ -412,6 +413,16 @@ class BypassVpnService : VpnService(), Runnable {
 
             startPresetMonitor(nativeTun2socksBuilt)
             startAsnAutoDetect()
+            // v3.9 CIS-MAX: фоновый decoy-трафик к реальным CDN — см.
+            // подробный разбор идеи в DecoyTrafficGenerator.kt (по мотивам
+            // habr.com/ru/articles/1068156/). Идёт в обход ciadpi/tun2socks
+            // через VpnService.protect(), не влияет на путь реального
+            // трафика пользователя.
+            try {
+                DecoyTrafficGenerator.start(this)
+            } catch (e: Exception) {
+                Log.w(TAG, "DecoyTrafficGenerator failed to start: ${e.message}")
+            }
 
             if (nativeTun2socksBuilt) {
                 // v3.7 CIS-MAX: native tun2socks (badvpn) реально читает/пишет
