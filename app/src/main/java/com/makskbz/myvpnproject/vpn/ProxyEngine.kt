@@ -106,6 +106,13 @@ object ProxyEngine {
 
         val autoBlacklistPath = File(vpnService.filesDir, AUTO_BLACKLIST_FILENAME).absolutePath
 
+        val effectiveSocksPort = if (config.ephemeralSocksPort) {
+            allocateEphemeralPort(config.socksPort)
+        } else {
+            config.socksPort
+        }
+        activeSocksPort = effectiveSocksPort
+
         val splitPosNum = config.splitPosition?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
             ?: config.oobPosition?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
             ?: 1
@@ -113,7 +120,7 @@ object ProxyEngine {
 
         // Step 1: Start ciadpi (SOCKS5 + multi-group auto-reconnect + decoy + DeadHosts + auto-blacklist)
         val ciadpiResult = ciadpiStart(
-            socksPort         = config.socksPort,
+            socksPort         = effectiveSocksPort,
             splitPos          = splitPosNum,
             disorder          = disorder,
             fakeEnabled       = config.fakeEnabled,
@@ -141,7 +148,7 @@ object ProxyEngine {
         // Step 2: Start tun2socks (TUN -> SOCKS5 + UDP:53 -> LocalDohServer)
         val tun2socksResult = tun2socksStart(
             tunFd        = tunFd,
-            socksPort    = config.socksPort,
+            socksPort    = effectiveSocksPort,
             tunAddr      = "10.0.0.2",
             tunGw        = "10.0.0.1",
             tunPrefix    = 24,
@@ -156,8 +163,105 @@ object ProxyEngine {
             return false
         }
 
-        Log.i(TAG, "Native engine v4.0 active: tun2socks(doh=$localDohPort) + ciadpi")
+        Log.i(TAG, "Native engine v4.5 active: tun2socks(doh=$localDohPort) + ciadpi(port=$effectiveSocksPort)")
         return true
+    }
+
+    @Volatile
+    var activeSocksPort: Int = 1080
+        private set
+
+    /**
+     * Picks an unused random high loopback port so third-party antifraud SDKs
+     * probing standard `127.0.0.1:1080` cannot fingerprint a local SOCKS5 proxy.
+     */
+    fun allocateEphemeralPort(fallback: Int = 1080): Int {
+        return try {
+            java.net.ServerSocket().use { ss ->
+                ss.reuseAddress = true
+                ss.bind(java.net.InetSocketAddress("127.0.0.1", 0))
+                val port = ss.localPort
+                if (port in 1024..65535) port else fallback
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "allocateEphemeralPort failed, using $fallback: ${e.message}")
+            fallback
+        }
+    }
+
+    /**
+     * Adds a normalized domain into the running native auto-blacklist (and disk).
+     * When the native engine is stopped, persists directly to `auto_blacklist.txt`
+     * using atomic tmp + fsync + rename so it is picked up on next start.
+     */
+    fun addUserBlacklistDomain(context: Context, rawInput: String): String? {
+        val norm = DomainNormalizer.normalize(rawInput) ?: return null
+        if (nativeLibsLoaded) {
+            try {
+                if (ciadpiAddBlacklistDomain(norm)) return norm
+            } catch (_: Exception) {}
+        }
+        val existing = readUserBlacklist(context).toMutableSet()
+        if (existing.add(norm)) {
+            writeUserBlacklistAtomic(context, existing.toList())
+        }
+        return norm
+    }
+
+    fun readUserBlacklist(context: Context): List<String> {
+        val file = File(context.filesDir, AUTO_BLACKLIST_FILENAME)
+        val source = when {
+            file.exists() && file.length() > 0 -> file
+            else -> File(context.filesDir, "$AUTO_BLACKLIST_FILENAME.bak").takeIf { it.exists() }
+        } ?: return emptyList()
+        return try {
+            source.readLines()
+                .mapNotNull { DomainNormalizer.normalize(it) }
+                .distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun importUserBlacklist(context: Context, rawText: String): Pair<Int, Int> {
+        val (valid, skipped) = DomainNormalizer.normalizeBulk(rawText)
+        if (valid.isEmpty()) return Pair(0, skipped)
+        val merged = linkedSetOf<String>()
+        merged.addAll(readUserBlacklist(context))
+        var addedCount = 0
+        for (d in valid) {
+            if (merged.add(d)) {
+                addedCount++
+                if (nativeLibsLoaded) {
+                    try { ciadpiAddBlacklistDomain(d) } catch (_: Exception) {}
+                }
+            }
+        }
+        writeUserBlacklistAtomic(context, merged.toList())
+        return Pair(addedCount, skipped)
+    }
+
+    private fun writeUserBlacklistAtomic(context: Context, domains: List<String>) {
+        val target = File(context.filesDir, AUTO_BLACKLIST_FILENAME)
+        val tmp = File(context.filesDir, "$AUTO_BLACKLIST_FILENAME.tmp")
+        val bak = File(context.filesDir, "$AUTO_BLACKLIST_FILENAME.bak")
+        try {
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(domains.joinToString("\n", postfix = if (domains.isEmpty()) "" else "\n").toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (target.exists()) {
+                try { target.copyTo(bak, overwrite = true) } catch (_: Exception) {}
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "writeUserBlacklistAtomic failed: ${e.message}")
+            try { tmp.delete() } catch (_: Exception) {}
+        }
     }
 
     fun setActiveDecoySni(sni: String) {
@@ -233,6 +337,8 @@ object ProxyEngine {
     private external fun ciadpiSetDecoySni(sni: String)
 
     private external fun ciadpiGetStats(): LongArray?
+
+    private external fun ciadpiAddBlacklistDomain(domain: String): Boolean
 
     @Suppress("unused")
     private external fun ciadpiVersion(): String

@@ -66,7 +66,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VPN_KBZMAX-debug-v4.0.0
+          name: VPN_KBZMAX-debug-v4.5.0
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
@@ -75,11 +75,11 @@ jobs:
         if: github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v4.0.0-cis-max"
-          name: "VPN_KBZMAX v4.0.0 CIS-MAX"
+          tag_name: "v4.5.0-cis-max"
+          name: "VPN_KBZMAX v4.5.0 CIS-MAX"
           body: |
-            ## VPN_KBZMAX v4.0.0 CIS-MAX
-            **Архитектура:** TUN → tun2socks (badvpn/lwIP + UDP:53 RFC 8484 DoH) → SOCKS5 → ciadpi (multi-group auto-reconnect, same-port TCP decoy, DeadHosts, selective auto-blacklist) → интернет
+            ## VPN_KBZMAX v4.5.0 CIS-MAX
+            **Архитектура:** TUN → tun2socks (badvpn/lwIP + UDP:53 RFC 8484 ECS DoH) → ephemeral SOCKS5 → ciadpi (PQ ClientHello reassembly, multi-group auto-reconnect, same-port TCP decoy incl. Vultr/Contabo/Melbicom, DeadHosts, atomic fsync auto-blacklist) + встроенный Telegram MTProto→WebSocket мост + диагностика сети + защита банков 210-ФЗ.
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

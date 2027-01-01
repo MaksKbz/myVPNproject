@@ -9,6 +9,7 @@ import java.util.concurrent.CopyOnWriteArraySet
  */
 data class VpnRuntimeState(
     val isRunning: Boolean = false,
+    val activePreset: String = "universal",
     val speedInBytesPerSec: Double = 0.0,
     val speedOutBytesPerSec: Double = 0.0,
     val stats: NativeStats = NativeStats()
@@ -36,6 +37,10 @@ object VpnStateStore {
             VpnRuntimeState(isRunning = false)
         }
         update(next)
+    }
+
+    fun setActivePreset(preset: String) {
+        update(current.copy(activePreset = preset))
     }
 
     fun addListener(listener: (VpnRuntimeState) -> Unit) {

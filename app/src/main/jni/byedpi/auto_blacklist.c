@@ -8,10 +8,12 @@
 #include "mpool.h"
 #include "byedpi_stats.h"
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mphdr *g_bl_pool = NULL;
 static char          g_persist_path[512] = { 0 };
 static size_t        g_persisted_count = 0;
@@ -150,13 +152,122 @@ static bool insert_domain_mem(const char *norm, int len) {
     return true;
 }
 
-int auto_bl_init(const char *persist_path) {
-    auto_bl_destroy();
-    g_bl_pool = mem_pool(0, CMP_HOST);
-    if (!g_bl_pool) {
-        return -1;
+#include <unistd.h>
+
+/* Keep track of persisted lines in memory so atomic rewrite is fast & exact. */
+static char *g_persisted_lines[AUTO_BL_MAX_PERSISTED];
+
+static void free_persisted_lines(void) {
+    for (size_t i = 0; i < g_persisted_count; i++) {
+        free(g_persisted_lines[i]);
+        g_persisted_lines[i] = NULL;
     }
     g_persisted_count = 0;
+}
+
+static void record_persisted_line(const char *norm, int nlen) {
+    if (g_persisted_count >= AUTO_BL_MAX_PERSISTED) return;
+    for (size_t i = 0; i < g_persisted_count; i++) {
+        if (g_persisted_lines[i] && strcmp(g_persisted_lines[i], norm) == 0) {
+            return;
+        }
+    }
+    char *copy = (char *)malloc((size_t)nlen + 1);
+    if (!copy) return;
+    memcpy(copy, norm, (size_t)nlen + 1);
+    g_persisted_lines[g_persisted_count++] = copy;
+}
+
+static bool write_file_atomic_fsync(const char *path) {
+    if (!path || !path[0]) return false;
+    char tmp_path[544];
+    char bak_path[544];
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path) >= (int)sizeof(tmp_path)) return false;
+    if (snprintf(bak_path, sizeof(bak_path), "%s.bak", path) >= (int)sizeof(bak_path)) return false;
+
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) return false;
+    for (size_t i = 0; i < g_persisted_count; i++) {
+        if (g_persisted_lines[i]) {
+            if (fprintf(f, "%s\n", g_persisted_lines[i]) < 0) {
+                fclose(f);
+                unlink(tmp_path);
+                return false;
+            }
+        }
+    }
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
+        fclose(f);
+        unlink(tmp_path);
+        return false;
+    }
+    if (fclose(f) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+
+    /* Best-effort backup of previous good file before atomic swap. */
+    FILE *orig = fopen(path, "r");
+    if (orig) {
+        FILE *bak = fopen(bak_path, "w");
+        if (bak) {
+            char buf[1024];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), orig)) > 0) {
+                fwrite(buf, 1, n, bak);
+            }
+            fflush(bak);
+            fsync(fileno(bak));
+            fclose(bak);
+        }
+        fclose(orig);
+    }
+
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+static bool load_domains_from_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[300];
+    bool any = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
+            continue;
+        }
+        char norm[256];
+        int nlen = 0;
+        if (normalize_domain(line, (int)strlen(line), norm, sizeof(norm), &nlen)) {
+            insert_domain_mem(norm, nlen);
+            record_persisted_line(norm, nlen);
+            any = true;
+        }
+    }
+    fclose(f);
+    return any;
+}
+
+static void auto_bl_destroy_locked(void) {
+    if (g_bl_pool) {
+        mem_destroy(g_bl_pool);
+        g_bl_pool = NULL;
+    }
+    g_persist_path[0] = '\0';
+    free_persisted_lines();
+}
+
+int auto_bl_init(const char *persist_path) {
+    pthread_mutex_lock(&g_bl_lock);
+    auto_bl_destroy_locked();
+    g_bl_pool = mem_pool(0, CMP_HOST);
+    if (!g_bl_pool) {
+        pthread_mutex_unlock(&g_bl_lock);
+        return -1;
+    }
     g_persist_path[0] = '\0';
 
     /* Seed with built-in blocked domain suffixes. */
@@ -174,37 +285,25 @@ int auto_bl_init(const char *persist_path) {
         strncpy(g_persist_path, persist_path, sizeof(g_persist_path) - 1);
         g_persist_path[sizeof(g_persist_path) - 1] = '\0';
 
-        FILE *f = fopen(g_persist_path, "r");
-        if (f) {
-            char line[300];
-            while (fgets(line, sizeof(line), f)) {
-                if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') {
-                    continue;
-                }
-                char norm[256];
-                int nlen = 0;
-                if (normalize_domain(line, (int)strlen(line), norm, sizeof(norm), &nlen)) {
-                    insert_domain_mem(norm, nlen);
-                    g_persisted_count++;
-                }
+        if (!load_domains_from_file(g_persist_path)) {
+            char bak_path[544];
+            if (snprintf(bak_path, sizeof(bak_path), "%s.bak", g_persist_path) < (int)sizeof(bak_path)) {
+                load_domains_from_file(bak_path);
             }
-            fclose(f);
         }
     }
+    pthread_mutex_unlock(&g_bl_lock);
     return 0;
 }
 
 void auto_bl_destroy(void) {
-    if (g_bl_pool) {
-        mem_destroy(g_bl_pool);
-        g_bl_pool = NULL;
-    }
-    g_persist_path[0] = '\0';
-    g_persisted_count = 0;
+    pthread_mutex_lock(&g_bl_lock);
+    auto_bl_destroy_locked();
+    pthread_mutex_unlock(&g_bl_lock);
 }
 
 bool auto_bl_contains(const char *host, int len) {
-    if (!g_bl_pool || !host || len <= 0) {
+    if (!host || len <= 0) {
         return false;
     }
     char norm[256];
@@ -212,12 +311,18 @@ bool auto_bl_contains(const char *host, int len) {
     if (!normalize_domain(host, len, norm, sizeof(norm), &nlen)) {
         return false;
     }
-    struct elem *v = mem_get(g_bl_pool, norm, nlen);
-    return v && v->len <= nlen;
+    pthread_mutex_lock(&g_bl_lock);
+    bool found = false;
+    if (g_bl_pool) {
+        struct elem *v = mem_get(g_bl_pool, norm, nlen);
+        found = (v && v->len <= nlen);
+    }
+    pthread_mutex_unlock(&g_bl_lock);
+    return found;
 }
 
 bool auto_bl_add(const char *host, int len) {
-    if (!g_bl_pool || !host || len <= 0) {
+    if (!host || len <= 0) {
         return false;
     }
     char norm[256];
@@ -225,22 +330,24 @@ bool auto_bl_add(const char *host, int len) {
     if (!normalize_domain(host, len, norm, sizeof(norm), &nlen)) {
         return false;
     }
-    if (!insert_domain_mem(norm, nlen)) {
+    pthread_mutex_lock(&g_bl_lock);
+    if (!g_bl_pool || !insert_domain_mem(norm, nlen)) {
+        pthread_mutex_unlock(&g_bl_lock);
         return false;
     }
     byedpi_stat_add(STAT_AUTO_BL_ADDED, 1);
 
     if (g_persist_path[0] && g_persisted_count < AUTO_BL_MAX_PERSISTED) {
-        FILE *f = fopen(g_persist_path, "a");
-        if (f) {
-            fprintf(f, "%s\n", norm);
-            fclose(f);
-            g_persisted_count++;
-        }
+        record_persisted_line(norm, nlen);
+        write_file_atomic_fsync(g_persist_path);
     }
+    pthread_mutex_unlock(&g_bl_lock);
     return true;
 }
 
 size_t auto_bl_count(void) {
-    return g_bl_pool ? g_bl_pool->count : 0;
+    pthread_mutex_lock(&g_bl_lock);
+    size_t c = g_bl_pool ? g_bl_pool->count : 0;
+    pthread_mutex_unlock(&g_bl_lock);
+    return c;
 }

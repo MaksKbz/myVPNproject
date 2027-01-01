@@ -472,11 +472,112 @@ static struct desync_params *find_dp(struct eval *client,
     return 0;
 }
 
-static int recv_and_connect(struct poolhd *pool, struct eval *val, int t) {
-    if (!(val->buff = buff_pop(pool, params.bfsize))) { return -1; }
-    val->buff->lock = tcp_recv_hook(pool, val, val->buff);
-    if (val->buff->lock <= 0) { return -1; }
+static int on_fin(struct poolhd *pool, struct eval *val);
+static int handle_err(struct poolhd *pool, struct eval *val, int e);
+
+/*
+ * VPN_KBZMAX v4.5: Full Post-Quantum TLS ClientHello reassembly.
+ * Modern Chromium (X25519MLKEM768) sends a ~1.8 KB ClientHello that splits
+ * across two TCP segments over our MTU=1400 TUN. Reading only the first
+ * segment (~1360 B) truncates extensions (missing SNI when permuted after
+ * ML-KEM key_share) and corrupts multi-tlsrec framing.
+ *
+ * We non-blockingly accumulate bytes into val->buff until the complete TLS
+ * Handshake record (5 + record_len) arrives, capped by buff->size (16 KB)
+ * and guarded by a 100 ms epoll timer so slow/non-TLS flows never stall.
+ */
+static int finalize_early_recv(struct poolhd *pool, struct eval *val) {
+    remove_timer(pool, val);
+    ssize_t total = val->buff ? val->buff->lock : 0;
+    if (total <= 0) {
+        return -1;
+    }
+    val->recv_count += total;
+    if (val->round_sent == 0) {
+        val->round_count++;
+        if (val->pair) {
+            val->pair->round_sent = 0;
+            val->pair->part_sent  = 0;
+        }
+    }
+    if (params.auto_reconnect && !val->sq_buff) {
+        val->sq_buff = buff_pop(pool, val->buff->size);
+        if (!val->sq_buff) {
+            return -1;
+        }
+        if ((size_t)total < val->sq_buff->size) {
+            memcpy(val->sq_buff->data, val->buff->data, (size_t)total);
+            val->sq_buff->lock = total;
+        } else {
+            free_first_req(pool, val);
+        }
+    }
     return connect_hook(pool, val, &val->addr, &on_connect);
+}
+
+static int recv_and_connect(struct poolhd *pool, struct eval *val, int t) {
+    if (t == POLLTIMEOUT) {
+        return finalize_early_recv(pool, val);
+    }
+    if (!val->buff) {
+        val->buff = buff_pop(pool, params.bfsize);
+        if (!val->buff) { return -1; }
+        val->buff->lock   = 0;
+        val->buff->offset = 0;
+    }
+
+    while ((size_t)val->buff->lock < val->buff->size) {
+        ssize_t avail = (ssize_t)val->buff->size - val->buff->lock;
+        ssize_t r = recv(val->fd, val->buff->data + val->buff->lock, (size_t)avail, 0);
+        if (r == 0) {
+            if (val->buff->lock > 0) {
+                return finalize_early_recv(pool, val);
+            }
+            return on_fin(pool, val);
+        }
+        if (r < 0) {
+            int err = get_e();
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                break;
+            }
+            uniperror("recv early");
+            return handle_err(pool, val, err);
+        }
+        val->buff->lock += r;
+
+        /* Inspect TLS record header as soon as we have at least 5 bytes. */
+        if (val->buff->lock >= 5) {
+            const uint8_t *d = (const uint8_t *)val->buff->data;
+            bool is_tls_hs = (d[0] == 0x16 && d[1] == 0x03 && d[2] <= 0x04);
+            if (!is_tls_hs) {
+                /* Plain HTTP or other protocol — proceed immediately. */
+                break;
+            }
+            size_t rec_len = 5u + (((size_t)d[3] << 8) | (size_t)d[4]);
+            if (rec_len > val->buff->size || (size_t)val->buff->lock >= rec_len) {
+                /* Complete TLS ClientHello received (or exceeds buffer cap). */
+                break;
+            }
+        }
+    }
+
+    if (val->buff->lock <= 0) {
+        return 0;
+    }
+
+    /* If we have a partial TLS ClientHello, wait up to 100 ms for the remaining
+     * TCP segment(s) in epoll without blocking other connections. */
+    if (val->buff->lock >= 5) {
+        const uint8_t *d = (const uint8_t *)val->buff->data;
+        if (d[0] == 0x16 && d[1] == 0x03 && d[2] <= 0x04) {
+            size_t rec_len = 5u + (((size_t)d[3] << 8) | (size_t)d[4]);
+            if (rec_len <= val->buff->size && (size_t)val->buff->lock < rec_len) {
+                set_timer(pool, val, 100);
+                return 0;
+            }
+        }
+    }
+    return finalize_early_recv(pool, val);
 }
 
 int connect_hook(struct poolhd *pool, struct eval *val,

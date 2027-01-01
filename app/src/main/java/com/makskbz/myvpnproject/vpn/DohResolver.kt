@@ -52,19 +52,42 @@ object DohResolver {
 
     private const val FAILURES_TO_SKIP = 3
     private const val SKIP_PROVIDER_MS = 300_000L
+    private const val STALE_GRACE_MS = 1_800_000L // 30 min stale-cache grace on network handoff
 
     data class DohProvider(
         val name: String,
         val ip: String,
-        val path: String = "/dns-query"
+        val path: String = "/dns-query",
+        val supportsEcs: Boolean = false
     )
 
+    // v4.5 CIS-MAX: ECS-enabled resolvers MUST go first for local anti-DPI!
+    // Because traffic exits directly from RU/CIS, EDNS Client Subnet ensures
+    // GeoDNS returns local RU/CIS CDN edges instead of foreign PoPs that hit
+    // the 16 KB TSPU freeze (Google 8.8.8.8 + Quad9 ECS 9.9.9.11).
     private val PROVIDERS = listOf(
-        DohProvider("AdGuard",    "94.140.14.14"),
-        DohProvider("Google",     "8.8.8.8"),
-        DohProvider("Cloudflare", "1.1.1.1"),
-        DohProvider("Quad9",      "9.9.9.9")
+        DohProvider("Google-ECS", "8.8.8.8",      supportsEcs = true),
+        DohProvider("Quad9-ECS",  "9.9.9.11",     supportsEcs = true),
+        DohProvider("AdGuard",    "94.140.14.14", supportsEcs = false),
+        DohProvider("Cloudflare", "1.1.1.1",      supportsEcs = false)
     )
+
+    // Per-domain EDNS Client Subnet overrides (e.g., Roblox rbxcdn.com returns
+    // empty CNAME chains to RU resolvers, while an EU ECS prefix yields a fast
+    // directly reachable Akamai edge IP).
+    private val DOMAIN_ECS_OVERRIDES: Map<String, Pair<String, Int>> = mapOf(
+        "rbxcdn.com" to Pair("95.216.0.0", 24)
+    )
+
+    fun providersList(): List<DohProvider> = PROVIDERS
+
+    fun findEcsOverride(host: String): Pair<String, Int>? {
+        val norm = host.trim().trimEnd('.').lowercase()
+        for ((suffix, ecs) in DOMAIN_ECS_OVERRIDES) {
+            if (norm == suffix || norm.endsWith(".$suffix")) return ecs
+        }
+        return null
+    }
 
     private class PooledConn(
         val rawSocket: Socket,
@@ -95,7 +118,7 @@ object DohResolver {
     private val ipLiteralRegex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
     fun init(cacheDir: File? = null) {
-        Log.i(TAG, "DohResolver v4.0 ready (RFC 8484 binary POST + keep-alive pool)")
+        Log.i(TAG, "DohResolver v4.5 ready (ECS-first RFC 8484 binary POST + stale-cache + keep-alive pool)")
     }
 
     /**
@@ -125,6 +148,22 @@ object DohResolver {
     }
 
     /**
+     * Probes a single DoH provider for diagnostics, returning (ok, rttMs).
+     */
+    fun probeProvider(provider: DohProvider, host: String = "www.youtube.com"): Pair<Boolean, Long> {
+        val start = System.currentTimeMillis()
+        return try {
+            val q = DnsWireCodec.buildQuery(host, DnsWireCodec.TYPE_A, 0)
+            val resp = sendWirePost(provider, q)
+            val meta = DnsWireCodec.parseResponseMeta(resp)
+            val ok = meta != null && meta.rcode == DnsWireCodec.RCODE_NOERROR && meta.addresses.isNotEmpty()
+            Pair(ok, System.currentTimeMillis() - start)
+        } catch (_: Exception) {
+            Pair(false, System.currentTimeMillis() - start)
+        }
+    }
+
+    /**
      * Resolves a raw RFC 1035 DNS wire query via RFC 8484 binary DoH.
      * Preserves exact wire format for any RR type (A, AAAA, HTTPS/SVCB, TXT, ...).
      *
@@ -146,23 +185,31 @@ object DohResolver {
 
         val cacheKey = "${question.name}|${question.qType}|${question.qClass}"
         val now = System.currentTimeMillis()
-        wireCache[cacheKey]?.let { entry ->
-            if (now < entry.expiresAtMs) {
-                return DnsWireCodec.patchTransactionId(entry.wireResponse, question.txId)
-            }
+        val cached = wireCache[cacheKey]
+        if (cached != null && now < cached.expiresAtMs) {
+            return DnsWireCodec.patchTransactionId(cached.wireResponse, question.txId)
         }
+        val staleFallback = if (cached != null && now < cached.expiresAtMs + STALE_GRACE_MS) {
+            cached.wireResponse
+        } else null
 
         // In-flight deduplication: concurrent queries for the same (name, type) share one upstream call.
         val newFuture = CompletableFuture<ByteArray?>()
         val existing = inflight.putIfAbsent(cacheKey, newFuture)
         if (existing != null) {
             val shared = try { existing.get() } catch (_: Exception) { null }
-            return shared?.let { DnsWireCodec.patchTransactionId(it, question.txId) }
+            return (shared ?: staleFallback)?.let { DnsWireCodec.patchTransactionId(it, question.txId) }
         }
 
         return try {
-            val normalizedQuery = DnsWireCodec.patchTransactionId(rawQuery, 0)
-            val response = queryProvidersWithCircuitBreaker(normalizedQuery)
+            val baseQuery = DnsWireCodec.patchTransactionId(rawQuery, 0)
+            val ecsOverride = findEcsOverride(question.name)
+            val wireToSend = if (ecsOverride != null) {
+                DnsWireCodec.withEdnsClientSubnet(baseQuery, ecsOverride.first, ecsOverride.second)
+            } else {
+                baseQuery
+            }
+            val response = queryProvidersWithCircuitBreaker(wireToSend, preferEcsOnly = ecsOverride != null)
             if (response != null) {
                 val meta = DnsWireCodec.parseResponseMeta(response)
                 if (meta != null && (meta.rcode == DnsWireCodec.RCODE_NOERROR || meta.rcode == DnsWireCodec.RCODE_NXDOMAIN)) {
@@ -173,13 +220,16 @@ object DohResolver {
                     }
                     putCache(cacheKey, WireCacheEntry(response, System.currentTimeMillis() + ttlMs))
                 }
+            } else if (staleFallback != null) {
+                Log.w(TAG, "DoH temporarily unreachable for ${question.name}; serving stale DoH cache")
             }
-            newFuture.complete(response)
-            response?.let { DnsWireCodec.patchTransactionId(it, question.txId) }
+            val finalResp = response ?: staleFallback
+            newFuture.complete(finalResp)
+            finalResp?.let { DnsWireCodec.patchTransactionId(it, question.txId) }
         } catch (e: Exception) {
-            newFuture.complete(null)
+            newFuture.complete(staleFallback)
             Log.w(TAG, "resolveWire failed for ${question.name}: ${e.message}")
-            null
+            staleFallback?.let { DnsWireCodec.patchTransactionId(it, question.txId) }
         } finally {
             inflight.remove(cacheKey, newFuture)
         }
@@ -271,9 +321,17 @@ object DohResolver {
         }
     }
 
-    private fun queryProvidersWithCircuitBreaker(wireQuery: ByteArray): ByteArray? {
+    private fun queryProvidersWithCircuitBreaker(
+        wireQuery: ByteArray,
+        preferEcsOnly: Boolean = false
+    ): ByteArray? {
+        val ordered = if (preferEcsOnly) {
+            PROVIDERS.filter { it.supportsEcs } + PROVIDERS.filter { !it.supportsEcs }
+        } else {
+            PROVIDERS
+        }
         var attemptedAny = false
-        for (provider in PROVIDERS) {
+        for (provider in ordered) {
             if (isProviderSkipped(provider)) continue
             attemptedAny = true
             try {
@@ -285,8 +343,8 @@ object DohResolver {
             }
         }
         // If every provider is currently tripped, try the first one anyway to recover immediately.
-        if (!attemptedAny && PROVIDERS.isNotEmpty()) {
-            val first = PROVIDERS[0]
+        if (!attemptedAny && ordered.isNotEmpty()) {
+            val first = ordered[0]
             return try {
                 val resp = sendWirePost(first, wireQuery)
                 recordProviderSuccess(first)

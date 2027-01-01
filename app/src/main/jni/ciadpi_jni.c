@@ -599,13 +599,28 @@ Java_com_makskbz_myvpnproject_vpn_ProxyEngine_ciadpiGetStats(
     return arr;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_makskbz_myvpnproject_vpn_ProxyEngine_ciadpiAddBlacklistDomain(
+        JNIEnv *env,
+        jobject thiz,
+        jstring domain)
+{
+    (void)thiz;
+    if (!domain) return JNI_FALSE;
+    const char *s = (*env)->GetStringUTFChars(env, domain, NULL);
+    if (!s) return JNI_FALSE;
+    bool added = auto_bl_add(s, (int)strlen(s));
+    (*env)->ReleaseStringUTFChars(env, domain, s);
+    return added ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_makskbz_myvpnproject_vpn_ProxyEngine_ciadpiVersion(
         JNIEnv *env,
         jobject thiz)
 {
     (void)thiz;
-    return (*env)->NewStringUTF(env, "byedpi/v4.0-cis-max");
+    return (*env)->NewStringUTF(env, "byedpi/v4.5-cis-max");
 }
 
 JNIEXPORT void JNICALL

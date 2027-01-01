@@ -144,6 +144,27 @@ object CrashLogger {
         }
     }
 
+    private val SECRET_PARAM_REGEX = Regex(
+        """(?i)(secret|token|password|passwd|auth|key)=([A-Za-z0-9._~+/=-]{4,})"""
+    )
+    private val BEARER_REGEX = Regex(
+        """(?i)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"""
+    )
+    private val USERINFO_URL_REGEX = Regex(
+        """(socks5?h?|https?)://[^/\s:@]+:[^/\s@]+@"""
+    )
+
+    /**
+     * Redacts proxy secrets, Bearer/Basic auth headers, and embedded URL
+     * credentials before diagnostic logs are copied or shared by the user.
+     */
+    fun sanitizeForShare(raw: String): String {
+        var out = SECRET_PARAM_REGEX.replace(raw) { m -> "${m.groupValues[1]}=<REDACTED>" }
+        out = BEARER_REGEX.replace(out) { m -> "${m.groupValues[1]} <REDACTED>" }
+        out = USERINFO_URL_REGEX.replace(out) { m -> "${m.groupValues[1]}://<REDACTED>@" }
+        return out
+    }
+
     /**
      * v3.7.9 CIS-MAX: НАЙДЕН И ИСПРАВЛЕН критический баг, объясняющий,
      * почему нативный (C) crash-лог за 4 версии подряд (v3.7.5-v3.7.8) НИ

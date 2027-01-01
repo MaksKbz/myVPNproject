@@ -106,6 +106,68 @@ object DnsWireCodec {
     }
 
     /**
+     * Appends an RFC 6891 OPT record carrying an RFC 7871 EDNS0 Client Subnet
+     * (ECS, option code 8) IPv4 prefix onto a standard single-question query.
+     *
+     * Used for per-domain GeoDNS fixes (e.g., `*.rbxcdn.com` where authoritative
+     * DNS returns an empty CNAME chain to RU resolvers, whereas an EU subnet
+     * returns a directly reachable Akamai IP).
+     *
+     * Strips any pre-existing additional records after the question section so
+     * the resulting packet contains exactly one clean OPT record (ARCOUNT=1).
+     */
+    fun withEdnsClientSubnet(
+        rawQuery: ByteArray,
+        ipv4Address: String,
+        prefixLen: Int = 24
+    ): ByteArray {
+        val q = parseQuery(rawQuery) ?: return rawQuery
+        val parts = ipv4Address.trim().split('.')
+        if (parts.size != 4) return rawQuery
+        val octets = ByteArray(4)
+        for (i in 0..3) {
+            val v = parts[i].toIntOrNull() ?: return rawQuery
+            if (v !in 0..255) return rawQuery
+            octets[i] = v.toByte()
+        }
+        val clampedPrefix = prefixLen.coerceIn(0, 32)
+        val addrBytesCount = (clampedPrefix + 7) / 8
+        val masked = ByteArray(addrBytesCount)
+        for (i in 0 until addrBytesCount) {
+            val bitsLeft = clampedPrefix - i * 8
+            val mask = if (bitsLeft >= 8) 0xFF else (0xFF shl (8 - bitsLeft)) and 0xFF
+            masked[i] = (octets[i].toInt() and mask).toByte()
+        }
+
+        // ECS option payload: FAMILY(2)=1 (IPv4) + SRC_PREFIX(1) + SCOPE_PREFIX(1)=0 + ADDR
+        val ecsDataLen = 4 + addrBytesCount
+        // OPT RDATA: OPTION_CODE(2)=8 + OPTION_LEN(2) + ECS_PAYLOAD
+        val optRdLen = 4 + ecsDataLen
+
+        val out = ByteArrayOutputStream(q.questionEndOffset + 11 + optRdLen)
+        // Copy header + question only, setting ANCOUNT=0, NSCOUNT=0, ARCOUNT=1.
+        out.write(rawQuery, 0, 6)
+        writeU16(out, 0) // ANCOUNT
+        writeU16(out, 0) // NSCOUNT
+        writeU16(out, 1) // ARCOUNT = 1 (OPT)
+        out.write(rawQuery, 12, q.questionEndOffset - 12)
+
+        // OPT pseudo-RR (RFC 6891)
+        out.write(0)               // NAME = root
+        writeU16(out, 41)          // TYPE = OPT (41)
+        writeU16(out, 1232)        // CLASS = UDP payload size
+        writeU32(out, 0)           // EXTENDED-RCODE + VERSION + Z = 0
+        writeU16(out, optRdLen)    // RDLENGTH
+        writeU16(out, 8)           // OPTION-CODE = 8 (EDNS Client Subnet)
+        writeU16(out, ecsDataLen)  // OPTION-LENGTH
+        writeU16(out, 1)           // FAMILY = 1 (IPv4)
+        out.write(clampedPrefix)   // SOURCE PREFIX-LENGTH
+        out.write(0)               // SCOPE PREFIX-LENGTH
+        out.write(masked)          // ADDRESS
+        return out.toByteArray()
+    }
+
+    /**
      * Extracts RCODE, minimum answer TTL, and all A/AAAA InetAddresses from
      * a raw RFC 1035 DNS wire response.
      */
