@@ -32,6 +32,11 @@ app/.cxx/
 app/src/main/jni/byedpi/build/
 app/src/main/jni/badvpn/build/
 
-# Keystore (никогда не коммитить пароль от подписи)
+# Keystore (никогда не коммитить приватные ключи подписи релиза!)
 *.keystore
 *.jks
+keystore.properties
+# Исключение: общий детерминированный debug-ключ (пароль 'android'),
+# чтобы все сборки CI и локальные debug APK подписывались одним сертификатом
+# и ставились поверх друг друга без ошибки конфликта пакетов.
+!app/debug.keystore

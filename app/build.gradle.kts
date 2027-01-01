@@ -38,8 +38,55 @@ android {
         }
     }
 
+    // v4.5.1: Единая постоянная подпись для всех сборок (CI и локальных).
+    // Если в окружении (GitHub Actions Secrets) передан приватный ключ релиза,
+    // используется он; иначе — фиксированный проектный app/debug.keystore,
+    // чтобы обновления APK всегда ставились поверх без конфликта подписи.
+    val envKeystorePath = System.getenv("SIGNING_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() && file(it).exists() }
+    val envStorePass = System.getenv("SIGNING_STORE_PASSWORD")
+    val envKeyAlias  = System.getenv("SIGNING_KEY_ALIAS")
+    val envKeyPass   = System.getenv("SIGNING_KEY_PASSWORD")
+    val hasPrivateSigning = envKeystorePath != null &&
+        !envStorePass.isNullOrBlank() &&
+        !envKeyAlias.isNullOrBlank() &&
+        !envKeyPass.isNullOrBlank()
+
+    signingConfigs {
+        getByName("debug") {
+            if (hasPrivateSigning) {
+                storeFile = file(envKeystorePath!!)
+                storePassword = envStorePass
+                keyAlias = envKeyAlias
+                keyPassword = envKeyPass
+            } else {
+                storeFile = file("debug.keystore")
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+        create("release") {
+            if (hasPrivateSigning) {
+                storeFile = file(envKeystorePath!!)
+                storePassword = envStorePass
+                keyAlias = envKeyAlias
+                keyPassword = envKeyPass
+            } else {
+                storeFile = file("debug.keystore")
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
