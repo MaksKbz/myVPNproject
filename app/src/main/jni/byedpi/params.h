@@ -96,6 +96,7 @@ struct desync_params {
     const char *str;
     long cache_ttl;
     const char *cache_file;
+    bool is_direct_group;
     struct desync_params *prev;
     struct desync_params *next;
 };
@@ -118,6 +119,9 @@ struct params {
     bool udp;
     bool delay_conn;
     bool auto_reconnect;
+    bool decoy_enabled;
+    bool dead_hosts_enabled;
+    bool selective_bypass;
     int  max_open;
     int  debug;
     size_t bfsize;

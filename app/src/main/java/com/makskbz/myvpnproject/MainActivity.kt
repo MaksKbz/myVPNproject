@@ -33,6 +33,8 @@ import com.makskbz.myvpnproject.vpn.BypassVpnService
 import com.makskbz.myvpnproject.vpn.ConfigManager
 import com.makskbz.myvpnproject.vpn.CrashLogger
 import com.makskbz.myvpnproject.vpn.ProxyEngine
+import com.makskbz.myvpnproject.vpn.VpnRuntimeState
+import com.makskbz.myvpnproject.vpn.VpnStateStore
 
 data class AppItem(val name: String, val packageName: String)
 
@@ -215,8 +217,16 @@ fun MainScreen(
     onClearCrashLogs: () -> Unit = {},
     onCopyToClipboard: (String) -> Unit = {}
 ) {
-    var isRunning by remember { mutableStateOf(false) }
-    var tabIndex  by remember { mutableStateOf(0) }
+    var vpnState by remember { mutableStateOf(VpnStateStore.current) }
+    var tabIndex by remember { mutableStateOf(0) }
+
+    DisposableEffect(Unit) {
+        val listener: (VpnRuntimeState) -> Unit = { next -> vpnState = next }
+        VpnStateStore.addListener(listener)
+        onDispose { VpnStateStore.removeListener(listener) }
+    }
+
+    val isRunning = vpnState.isRunning
 
     Column(
         modifier = Modifier
@@ -240,8 +250,8 @@ fun MainScreen(
 
         Button(
             onClick = {
-                if (isRunning) { onStopVpn(); isRunning = false }
-                else           { onSaveApps(); onStartVpn(); isRunning = true }
+                if (isRunning) { onStopVpn() }
+                else           { onSaveApps(); onStartVpn() }
             },
             modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(
@@ -256,9 +266,16 @@ fun MainScreen(
             )
         }
 
+        val statusLine = if (isRunning) {
+            val down = VpnStateStore.formatSpeed(vpnState.speedInBytesPerSec)
+            val up = VpnStateStore.formatSpeed(vpnState.speedOutBytesPerSec)
+            "\u25cf Активен \u2022 \u2193 $down \u2022 \u2191 $up \u2022 соед.: ${vpnState.stats.activeConns}"
+        } else {
+            "\u25cb Остановлен"
+        }
+
         Text(
-            text = if (isRunning) "\u25cf Активен \u2014 метод обхода подбирается автоматически"
-                   else            "\u25cb Остановлен",
+            text = statusLine,
             fontSize = 13.sp,
             color = if (isRunning) Color(0xFF4CAF50) else Color.Gray,
             modifier = Modifier.padding(vertical = 8.dp)

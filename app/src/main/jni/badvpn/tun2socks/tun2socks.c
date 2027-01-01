@@ -119,6 +119,82 @@ static void bridge_stop_pipe_handler(void *user, int events) {
  * логгера, иначе BLog_Free() упадёт по нулевому указателю. */
 static void bridge_log_free(void) {
 }
+
+/* VPN_KBZMAX v4.0: Native UDP:53 -> LocalDohServer bridge.
+ * 38-byte envelope:
+ *   [0]      ip_version (4 or 6)
+ *   [1]      reserved (0)
+ *   [2..3]   local_port (NBO)
+ *   [4..5]   remote_port (NBO, 53)
+ *   [6..21]  local_ip  (IPv4 in [6..9] zero-padded, or 16-byte IPv6)
+ *   [22..37] remote_ip (IPv4 in [22..25] zero-padded, or 16-byte IPv6)
+ *   [38..]   raw DNS wire-format payload
+ */
+#define DOH_BRIDGE_HDR_LEN 38
+static int bridge_doh_fd = -1;
+static BFileDescriptor bridge_doh_bfd;
+static struct sockaddr_in bridge_doh_target;
+static void udp_send_packet_to_device (void *unused, BAddr local_addr, BAddr remote_addr, const uint8_t *data, int data_len);
+
+static int bridge_doh_forward_query(BAddr local_addr, BAddr remote_addr, const uint8_t *data, int data_len) {
+    if (bridge_doh_fd < 0 || data_len <= 0 || data_len > 2048) {
+        return 0;
+    }
+    uint8_t buf[DOH_BRIDGE_HDR_LEN + 2048];
+    memset(buf, 0, DOH_BRIDGE_HDR_LEN);
+    if (local_addr.type == BADDR_TYPE_IPV4 && remote_addr.type == BADDR_TYPE_IPV4) {
+        buf[0] = 4;
+        memcpy(buf + 2, &local_addr.ipv4.port, 2);
+        memcpy(buf + 4, &remote_addr.ipv4.port, 2);
+        memcpy(buf + 6, &local_addr.ipv4.ip, 4);
+        memcpy(buf + 22, &remote_addr.ipv4.ip, 4);
+    } else if (local_addr.type == BADDR_TYPE_IPV6 && remote_addr.type == BADDR_TYPE_IPV6) {
+        buf[0] = 6;
+        memcpy(buf + 2, &local_addr.ipv6.port, 2);
+        memcpy(buf + 4, &remote_addr.ipv6.port, 2);
+        memcpy(buf + 6, local_addr.ipv6.ip, 16);
+        memcpy(buf + 22, remote_addr.ipv6.ip, 16);
+    } else {
+        return 0;
+    }
+    memcpy(buf + DOH_BRIDGE_HDR_LEN, data, (size_t)data_len);
+    ssize_t sent = sendto(bridge_doh_fd, buf, (size_t)(DOH_BRIDGE_HDR_LEN + data_len), 0,
+                          (const struct sockaddr *)&bridge_doh_target, sizeof(bridge_doh_target));
+    return sent > 0 ? 1 : 0;
+}
+
+static void bridge_doh_read_handler(void *user, int events) {
+    (void)user;
+    (void)events;
+    if (bridge_doh_fd < 0) return;
+
+    uint8_t buf[DOH_BRIDGE_HDR_LEN + 2048];
+    for (;;) {
+        ssize_t n = recvfrom(bridge_doh_fd, buf, sizeof(buf), 0, NULL, NULL);
+        if (n <= DOH_BRIDGE_HDR_LEN) {
+            break;
+        }
+        BAddr local_addr, remote_addr;
+        uint16_t lport = 0, rport = 0;
+        memcpy(&lport, buf + 2, 2);
+        memcpy(&rport, buf + 4, 2);
+        if (buf[0] == 4) {
+            uint32_t lip = 0, rip = 0;
+            memcpy(&lip, buf + 6, 4);
+            memcpy(&rip, buf + 22, 4);
+            BAddr_InitIPv4(&local_addr, lip, lport);
+            BAddr_InitIPv4(&remote_addr, rip, rport);
+        } else if (buf[0] == 6) {
+            BAddr_InitIPv6(&local_addr, buf + 6, lport);
+            BAddr_InitIPv6(&remote_addr, buf + 22, rport);
+        } else {
+            continue;
+        }
+        udp_send_packet_to_device(NULL, local_addr, remote_addr,
+                                  buf + DOH_BRIDGE_HDR_LEN,
+                                  (int)(n - DOH_BRIDGE_HDR_LEN));
+    }
+}
 #endif /* TUN2SOCKS_LIBRARY_MODE */
 
 #define LOGGER_STDOUT 1
@@ -1248,6 +1324,21 @@ int process_device_udp_packet (uint8_t *data, int data_len)
         BLog(BLOG_ERROR, "packet is too large, cannot send to udpgw");
         goto fail;
     }
+
+#ifdef TUN2SOCKS_LIBRARY_MODE
+    /* VPN_KBZMAX v4.0: Intercept plaintext UDP:53 (both IPv4 and IPv6) and
+     * forward raw DNS wire queries to LocalDohServer on 127.0.0.1:<port> so
+     * DNS never leaks in plaintext to the ISP. */
+    if (bridge_doh_fd >= 0) {
+        uint16_t dport = (remote_addr.type == BADDR_TYPE_IPV4)
+            ? remote_addr.ipv4.port : remote_addr.ipv6.port;
+        if (dport == hton16(53)) {
+            if (bridge_doh_forward_query(local_addr, remote_addr, data, data_len)) {
+                return 1;
+            }
+        }
+    }
+#endif
     
     // submit packet to udpgw or SOCKS UDP
     if (udp_mode == UdpModeUdpgw) {
@@ -2152,6 +2243,36 @@ int tun2socks_bridge_run(const struct tun2socks_bridge_config *cfg)
         SOCKS_UDP_SEND_BUFFER_PACKETS, UDPGW_KEEPALIVE_TIME, socks_server_addr,
         socks_auth_info, socks_num_auth_info, &ss, NULL, udp_send_packet_to_device);
 
+    /* VPN_KBZMAX v4.0: Open local UDP socket to LocalDohServer if configured. */
+    bridge_doh_fd = -1;
+    if (cfg->local_doh_port > 0 && cfg->local_doh_port <= 65535) {
+        int dfd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (dfd >= 0) {
+            struct sockaddr_in laddr;
+            memset(&laddr, 0, sizeof(laddr));
+            laddr.sin_family = AF_INET;
+            laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            laddr.sin_port = 0;
+            if (bind(dfd, (struct sockaddr *)&laddr, sizeof(laddr)) == 0 &&
+                fcntl(dfd, F_SETFL, O_NONBLOCK) == 0) {
+                memset(&bridge_doh_target, 0, sizeof(bridge_doh_target));
+                bridge_doh_target.sin_family = AF_INET;
+                bridge_doh_target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                bridge_doh_target.sin_port = htons((uint16_t)cfg->local_doh_port);
+                BFileDescriptor_Init(&bridge_doh_bfd, dfd, bridge_doh_read_handler, NULL);
+                if (BReactor_AddFileDescriptor(&ss, &bridge_doh_bfd)) {
+                    BReactor_SetFileDescriptorEvents(&ss, &bridge_doh_bfd, BREACTOR_READ);
+                    bridge_doh_fd = dfd;
+                    BLog(BLOG_NOTICE, "Native UDP:53 DoH bridge active -> 127.0.0.1:%d", cfg->local_doh_port);
+                } else {
+                    close(dfd);
+                }
+            } else {
+                close(dfd);
+            }
+        }
+    }
+
     BPending_Init(&lwip_init_job, BReactor_PendingGroup(&ss), lwip_init_job_hadler, NULL);
     BPending_Set(&lwip_init_job);
 
@@ -2186,6 +2307,11 @@ int tun2socks_bridge_run(const struct tun2socks_bridge_config *cfg)
     BReactor_RemoveTimer(&ss, &tcp_timer);
     BFree(device_write_buf);
     BPending_Free(&lwip_init_job);
+    if (bridge_doh_fd >= 0) {
+        BReactor_RemoveFileDescriptor(&ss, &bridge_doh_bfd);
+        close(bridge_doh_fd);
+        bridge_doh_fd = -1;
+    }
     SocksUdpClient_Free(&socks_udp_client);
     SinglePacketBuffer_Free(&device_read_buffer);
     PacketPassInterface_Free(&device_read_interface);
@@ -2201,6 +2327,11 @@ int tun2socks_bridge_run(const struct tun2socks_bridge_config *cfg)
     return 0;
 
 fail_udpmode:
+    if (bridge_doh_fd >= 0) {
+        BReactor_RemoveFileDescriptor(&ss, &bridge_doh_bfd);
+        close(bridge_doh_fd);
+        bridge_doh_fd = -1;
+    }
     SocksUdpClient_Free(&socks_udp_client);
     SinglePacketBuffer_Free(&device_read_buffer);
 fail_tap:

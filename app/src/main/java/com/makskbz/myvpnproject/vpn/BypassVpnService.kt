@@ -103,6 +103,8 @@ class BypassVpnService : VpnService(), Runnable {
         }
         proxyEngineStopThread = null
         isRunning = true
+        VpnStateStore.setRunning(true)
+        VpnTileService.requestTileUpdate(this)
         CrashLogger.checkpoint(this, "startVpn: перед startForeground()")
         try {
             startForeground(NOTIFICATION_ID, buildNotification())
@@ -114,7 +116,7 @@ class BypassVpnService : VpnService(), Runnable {
         executorService = Executors.newCachedThreadPool()
         vpnThread = Thread({ runVpn(allowedApps) }, "BypassVpnThread").apply { start() }
         startFastMemoryWatch()
-        Log.i(TAG, "VPN service v3.5-hybrid started. Preset: $activePresetId")
+        Log.i(TAG, "VPN service v4.0 started. Preset: $activePresetId")
     }
 
     // v3.7.7 CIS-MAX: предыдущий checkpoint-лог показал, что процесс
@@ -222,9 +224,12 @@ class BypassVpnService : VpnService(), Runnable {
     private fun stopVpn() {
         if (!isRunning) return
         isRunning = false
+        VpnStateStore.setRunning(false)
+        VpnTileService.requestTileUpdate(this)
         CrashLogger.checkpoint(this, "stopVpn: начало")
         monitorThread?.interrupt()
         monitorThread = null
+        try { DecoySniProber.stop() } catch (_: Exception) {}
         try { DecoyTrafficGenerator.stop() } catch (_: Exception) {}
 
         // Шаг 1 (КРИТИЧНО первым): закрываем TUN fd — Android немедленно
@@ -413,11 +418,13 @@ class BypassVpnService : VpnService(), Runnable {
 
             startPresetMonitor(nativeTun2socksBuilt)
             startAsnAutoDetect()
-            // v3.9 CIS-MAX: фоновый decoy-трафик к реальным CDN — см.
-            // подробный разбор идеи в DecoyTrafficGenerator.kt (по мотивам
-            // habr.com/ru/articles/1068156/). Идёт в обход ciadpi/tun2socks
-            // через VpnService.protect(), не влияет на путь реального
-            // трафика пользователя.
+            if (currentConfig.decoyEnabled) {
+                try {
+                    DecoySniProber.start(this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "DecoySniProber failed to start: ${e.message}")
+                }
+            }
             try {
                 DecoyTrafficGenerator.start(this)
             } catch (e: Exception) {
@@ -425,19 +432,10 @@ class BypassVpnService : VpnService(), Runnable {
             }
 
             if (nativeTun2socksBuilt) {
-                // v3.7 CIS-MAX: native tun2socks (badvpn) реально читает/пишет
-                // TUN fd напрямую в C-коде (dup()'нутый fd, см.
-                // tun2socks_bridge.c). Kotlin НЕ должен параллельно трогать
-                // тот же fd — вместо packet-loop просто ждём остановки
-                // сервиса, обновляя уведомление по таймеру.
                 Log.i(TAG, "Native tun2socks active — Kotlin packet-loop disabled, TUN owned by native code")
                 CrashLogger.checkpoint(this, "runVpn: перед runNativeIdleLoop()")
                 runNativeIdleLoop()
             } else {
-                // Fallback: badvpn недоступен на этапе сборки (stub-режим).
-                // Используем старый Kotlin packet-loop как best-effort —
-                // он НЕ гарантирует полноценную доставку пакетов в интернет
-                // (нет реального TCP/IP стека), см. TUN2SOCKS_AND_ECH_PLAN.md.
                 Log.w(TAG, "Native tun2socks NOT built — falling back to limited Kotlin packet-loop")
                 CrashLogger.checkpoint(this, "runVpn: перед runKotlinPacketLoop()")
                 runKotlinPacketLoop()
@@ -458,26 +456,11 @@ class BypassVpnService : VpnService(), Runnable {
         }
     }
 
-    /**
-     * Простой ожидающий цикл на время работы native tun2socks — TUN fd
-     * полностью принадлежит нативному коду (badvpn читает/пишет его
-     * напрямую через дескриптор, полученный через dup()). Здесь только
-     * периодически обновляем уведомление статистикой (packets processed
-     * недоступны из Kotlin в этом режиме — статистику см. в logcat по
-     * тегу tun2socks_jni/ciadpi_jni).
-     */
     private fun runNativeIdleLoop() {
         CrashLogger.checkpoint(this, "runNativeIdleLoop: вход, isRunning=$isRunning")
-        var lastNotifyTime = System.currentTimeMillis()
-        // v3.7.6 CIS-MAX: чекпоинт КАЖДУЮ секунду (не только при входе) —
-        // резко сужает окно неопределённости при диагностике SIGKILL. Если
-        // Kotlin-поток успевает записать несколько таких точек перед
-        // смертью процесса, значит сам Kotlin/JVM был жив всё это время —
-        // убило либо нативный код (tun2socks/ciadpi под реальной сетевой
-        // нагрузкой, не протестированной синтетическим E2E-тестом с одним
-        // TCP-соединением), либо процесс целиком системным watchdog'ом
-        // ПОКА JVM ещё жила. Если же после "вход" сразу тишина — процесс
-        // убит практически мгновенно после входа в цикл.
+        var lastStatsTime = System.currentTimeMillis()
+        var lastBytesIn = 0L
+        var lastBytesOut = 0L
         var tick = 0
         while (isRunning) {
             try {
@@ -486,11 +469,33 @@ class BypassVpnService : VpnService(), Runnable {
                 break
             }
             tick++
-            CrashLogger.checkpoint(this, "runNativeIdleLoop: tick=$tick (${tick}s после входа)")
+            if (tick <= 10 || tick % 10 == 0) {
+                CrashLogger.checkpoint(this, "runNativeIdleLoop: tick=$tick (${tick}s после входа)")
+            }
             val now = System.currentTimeMillis()
-            if (now - lastNotifyTime > 10000) {
-                updateNotification("Активен (native tun2socks) • $activePresetId")
-                lastNotifyTime = now
+            val dtSec = (now - lastStatsTime) / 1000.0
+            if (dtSec >= 3.0) {
+                val stats = ProxyEngine.getNativeStats()
+                if (stats != null) {
+                    val speedIn = ((stats.bytesIn - lastBytesIn).coerceAtLeast(0L)) / dtSec
+                    val speedOut = ((stats.bytesOut - lastBytesOut).coerceAtLeast(0L)) / dtSec
+                    lastBytesIn = stats.bytesIn
+                    lastBytesOut = stats.bytesOut
+                    VpnStateStore.update(
+                        VpnRuntimeState(
+                            isRunning = true,
+                            speedInBytesPerSec = speedIn,
+                            speedOutBytesPerSec = speedOut,
+                            stats = stats
+                        )
+                    )
+                    if (tick % 6 == 0) {
+                        val down = VpnStateStore.formatSpeed(speedIn)
+                        val up = VpnStateStore.formatSpeed(speedOut)
+                        updateNotification("↓ $down • ↑ $up • соед.: ${stats.activeConns}")
+                    }
+                }
+                lastStatsTime = now
             }
         }
         Log.i(TAG, "Native idle loop finished")
@@ -633,35 +638,49 @@ class BypassVpnService : VpnService(), Runnable {
     private fun startPresetMonitor(nativeBuilt: Boolean) {
         monitorThread?.interrupt()
         monitorThread = Thread({
+            // v4.0: Global HTTPS endpoints only — domestic unblocked hosts
+            // (yandex.ru/vk.com) previously returned 200 even when DPI bypass
+            // was broken, masking failures.
             val testUrls = listOf(
                 "https://1.1.1.1/cdn-cgi/trace",
-                "https://77.88.8.8/",
+                "https://cp.cloudflare.com/generate_204",
                 "https://www.google.com/generate_204",
-                "https://yandex.ru/",
-                "https://www.youtube.com/generate_204",
-                "https://vk.com/",
-                "https://ok.ru/"
+                "https://www.youtube.com/generate_204"
             )
             var idx = 0
+            var lastSeenBytesIn = 0L
             while (isRunning) {
                 try {
                     Thread.sleep(15000)
                     if (!isRunning) break
                     var needTest = (++idx % 4 == 0)
                     if (!nativeBuilt) {
-                        // Старая эвристика имеет смысл ТОЛЬКО в fallback-режиме
-                        // (runKotlinPacketLoop() реально обновляет lastPacketTime).
                         val idleMs = System.currentTimeMillis() - lastPacketTime
                         if (idleMs > 30000) needTest = true
                     }
                     if (needTest) {
+                        // v4.0: Because native ciadpi now performs per-connection
+                        // multi-group auto_reconnect without dropping active sessions,
+                        // never disruptively restart the whole engine while real traffic
+                        // is actively flowing through it.
+                        val currentBytesIn = if (nativeBuilt) {
+                            ProxyEngine.getNativeStats()?.bytesIn ?: 0L
+                        } else 0L
+                        val trafficFlowing = nativeBuilt && currentBytesIn > lastSeenBytesIn + 4096L
+                        lastSeenBytesIn = currentBytesIn
+
+                        if (trafficFlowing) {
+                            consecutiveFails = 0
+                            continue
+                        }
+
                         val ok = testConnectivity(testUrls)
                         if (ok) {
                             consecutiveFails = 0
                         } else {
                             consecutiveFails++
-                            Log.w(TAG, "Connectivity test failed $consecutiveFails/2")
-                            if (consecutiveFails >= 2) {
+                            Log.w(TAG, "Connectivity test failed $consecutiveFails/3")
+                            if (consecutiveFails >= 3) {
                                 switchToNextPreset()
                                 consecutiveFails = 0
                             }
@@ -681,28 +700,20 @@ class BypassVpnService : VpnService(), Runnable {
     private fun testConnectivity(urls: List<String> = listOf(
         "https://1.1.1.1/cdn-cgi/trace",
         "https://cp.cloudflare.com/generate_204",
-        "https://www.google.com/generate_204",
-        "https://yandex.ru/",
-        "https://vk.com/"
+        "https://www.google.com/generate_204"
     )): Boolean {
-        // v3.6.1: DoH-резолв домена (DohResolver — чистый HttpsURLConnection,
-        // без okhttp) перед подключением, чтобы не полагаться на системный
-        // DNS резолвер, который провайдер может спуфить.
         for (u in urls) {
             try {
                 val url = URL(u)
                 val host = url.host
-                // Прогреваем DoH-резолв (полезно даже если сама проверка идёт через
-                // системный стек — подтверждает, что DoH-путь резолвинга живой).
                 try { DohResolver.resolve(host) } catch (_: Exception) {}
 
                 val conn = url.openConnection() as HttpURLConnection
-                conn.connectTimeout = 2500
-                conn.readTimeout = 2500
+                conn.connectTimeout = 3000
+                conn.readTimeout = 3000
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
-                conn.setRequestProperty("User-Agent", "myVPNproject/3.6 CIS")
-                // Трафик идёт ЧЕРЕЗ VPN — проверяем обход
+                conn.setRequestProperty("User-Agent", "VPN_KBZMAX/4.0")
                 val code = conn.responseCode
                 conn.disconnect()
                 if (code in 200..399 || code == 204) {

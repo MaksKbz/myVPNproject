@@ -6,30 +6,37 @@ import android.util.Log
 import java.io.File
 
 /**
- * ProxyEngine — Kotlin-мост между BypassVpnService и нативными библиотеками.
+ * Snapshot of lock-free atomic telemetry counters exported from native ciadpi_jni.
+ */
+data class NativeStats(
+    val totalConns: Long = 0,
+    val activeConns: Long = 0,
+    val desyncConns: Long = 0,
+    val directConns: Long = 0,
+    val decoyConns: Long = 0,
+    val decoyOk: Long = 0,
+    val autoReconnCount: Long = 0,
+    val deadHostsSkipped: Long = 0,
+    val errorConns: Long = 0,
+    val bytesIn: Long = 0,
+    val bytesOut: Long = 0,
+    val autoBlacklistAdded: Long = 0
+)
+
+/**
+ * ProxyEngine — Kotlin JNI bridge for VPN_KBZMAX v4.0 CIS-MAX.
  *
- * Архитектура (v3.7 CIS-MAX — tun2socks больше не stub):
- *   TUN fd → tun2socks (badvpn, C, JNI) → SOCKS5 127.0.0.1:1080 → ciadpi (byedpi, C, JNI) → интернет
- *
- * Жизненный цикл:
- *   1. BypassVpnService.startVpn() вызывает ProxyEngine.start(tunFd, config)
- *   2. ProxyEngine запускает ciadpi (SOCKS5-прокси с DPI-обходом)
- *   3. ProxyEngine запускает tun2socks (полноценный форвардинг TUN → SOCKS5,
- *      включая TCP через lwIP-стек и UDP через SOCKS5 UDP ASSOCIATE)
- *   4. При остановке — обратный порядок: tun2socks → ciadpi
- *
- * ВАЖНО: когда native tun2socks реально запущен (isNativeForwardingActive()
- * возвращает true), он сам читает/пишет TUN fd напрямую в нативном коде
- * (через dup() внутри BTap_Init2, см. tun2socks_bridge.c). В этом случае
- * BypassVpnService НЕ должен параллельно читать тот же TUN fd через
- * Kotlin FileInputStream/FileOutputStream — это гонка за пакеты между
- * двумя независимыми читателями одного fd. Kotlin packet-loop
- * (PacketProcessor/DnsInterceptor) остаётся только как fallback для
- * stub-сборки (когда badvpn недоступен на этапе компиляции).
+ * Native data plane:
+ *   TUN fd -> tun2socks (badvpn + lwIP)
+ *     |- UDP/443 (QUIC)  -> dropped (fast TCP/TLS fallback)
+ *     |- UDP/53  (DNS)   -> LocalDohServer (RFC 8484 binary DoH, keep-alive, protect())
+ *     '- TCP/UDP         -> SOCKS5 127.0.0.1:1080 -> ciadpi (multi-group auto-reconnect,
+ *                           same-source-port TCP decoy, DeadHosts, selective auto-blacklist)
  */
 object ProxyEngine {
 
     private const val TAG = "ProxyEngine"
+    const val AUTO_BLACKLIST_FILENAME = "auto_blacklist.txt"
 
     @Volatile private var nativeLibsLoaded = false
 
@@ -44,10 +51,6 @@ object ProxyEngine {
         }
     }
 
-    /**
-     * v3.7.4 CIS-MAX: устанавливает нативный обработчик крашей (SIGABRT/
-     * SIGSEGV/...), пишущий диагностику в файл внутри filesDir приложения.
-     */
     fun installCrashHandler(context: Context) {
         if (!nativeLibsLoaded) return
         val path = CrashLogger.nativeCrashLogPath(context)
@@ -65,42 +68,21 @@ object ProxyEngine {
         }
     }
 
-    /**
-     * Запускает полный нативный стек:
-     *   1. ciadpi — SOCKS5-прокси с DPI-обходом на порту config.socksPort
-     *   2. tun2socks — читает пакеты из TUN fd напрямую и форвардит в SOCKS5
-     *
-     * v3.7.14: пробрасывает ПОЛНЫЙ набор desync-параметров пресета (oob,
-     * tlsrec, modHttp, udpFake) — раньше JNI игнорировал oob/tlsrec/modHttp,
-     * из-за чего пресет "universal" (OOB по SNI) фактически работал как
-     * простой disorder@1, а youtube/aggressive теряли TLS-record split.
-     * Также передаёт IPv6-адрес netif в tun2socks (раньше IPv6 TCP/UDP
-     * из TUN молча дропался lwIP'ом — Chrome Happy-Eyeballs к Cloudflare
-     * сайтам вроде meduza.io зависал на мёртвом AAAA-пути).
-     *
-     * v3.8 SUPER-BYPASS: ДО запуска ciadpi поднимаем ProtectSocketServer
-     * (см. ProtectSocketServer.kt) — AF_UNIX сервер, дающий нативному
-     * коду возможность вызвать VpnService.protect(fd) на каждом исходящем
-     * сокете (byedpi/extend.c: socket_mod()/protect(), уже вендорено,
-     * раньше просто не было моста на Kotlin-стороне). Без этого outbound-
-     * сокеты ciadpi сами попадали в TUN — петля TUN→SOCKS→ciadpi→TUN,
-     * из-за которой сайты либо не открывались, либо открывались через
-     * раз, при том что сторонние приложения (ByeDPI) с собственной
-     * protect-связкой работали нормально на том же устройстве.
-     */
-    fun start(tunFd: Int, config: BypassConfig, vpnService: VpnService, ipv6Enabled: Boolean = true): Boolean {
+    fun start(
+        tunFd: Int,
+        config: BypassConfig,
+        vpnService: VpnService,
+        ipv6Enabled: Boolean = true
+    ): Boolean {
         if (!nativeLibsLoaded) {
             Log.e(TAG, "Native libraries not loaded — cannot start native engine")
             return false
         }
 
-        Log.i(TAG, "Starting native engine: preset=${config.presetName} port=${config.socksPort} " +
-                "split=${config.splitPosition} disorder=${config.disorderPosition} " +
-                "oob=${config.oobPosition} fake=${config.fakeEnabled} tlsrec=${config.tlsRec}")
+        Log.i(TAG, "Starting native engine v4.0: preset=${config.presetName} port=${config.socksPort} " +
+                "doh=${config.dnsInterceptEnabled} decoy=${config.decoyEnabled} " +
+                "deadHosts=${config.deadHostsEnabled} selective=${config.selectiveBypassEnabled}")
 
-        // v3.8 SUPER-BYPASS: путь берём из filesDir приложения (доступен на
-        // чтение/запись самому процессу, недоступен другим приложениям —
-        // как и рекомендовано для AF_UNIX FILESYSTEM-сокетов на Android).
         val protectPath = File(vpnService.filesDir, "protect_path").absolutePath
         val protectServerOk = try {
             ProtectSocketServer.start(protectPath, vpnService)
@@ -109,109 +91,148 @@ object ProxyEngine {
             false
         }
         if (!protectServerOk) {
-            // Не фатально — движок всё равно запустится (это поведение
-            // ДО v3.8), но без protect() возможна петля TUN↔SOCKS для
-            // некоторых прошивок. Логируем явно, чтобы это было видно.
-            Log.w(TAG, "ProtectSocketServer failed to start — outbound sockets NOT protected, " +
-                    "may loop back into TUN on some OEM firmwares")
+            Log.w(TAG, "ProtectSocketServer failed to start — outbound sockets NOT protected")
         }
 
-        // Числовая fallback-позиция split (если строка не распарсится в C).
+        // Stage 2: Start RFC 8484 binary LocalDohServer for native UDP:53 interception.
+        val localDohPort = if (config.dnsInterceptEnabled) {
+            try {
+                LocalDohServer.start(vpnService, ipv6Enabled)
+            } catch (e: Exception) {
+                Log.w(TAG, "LocalDohServer failed to start: ${e.message}")
+                0
+            }
+        } else 0
+
+        val autoBlacklistPath = File(vpnService.filesDir, AUTO_BLACKLIST_FILENAME).absolutePath
+
         val splitPosNum = config.splitPosition?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
             ?: config.oobPosition?.let { Regex("""\d+""").find(it)?.value?.toIntOrNull() }
             ?: 1
         val disorder = if (config.disorderPosition != null) 1 else 0
 
-        // Шаг 1: запускаем ciadpi — DPI-обход через SOCKS5
+        // Step 1: Start ciadpi (SOCKS5 + multi-group auto-reconnect + decoy + DeadHosts + auto-blacklist)
         val ciadpiResult = ciadpiStart(
-            socksPort     = config.socksPort,
-            splitPos      = splitPosNum,
-            disorder      = disorder,
-            fakeEnabled   = config.fakeEnabled,
-            fakeTtl       = config.fakeTtl,
-            dropSack      = config.dropSack,
-            autoMode      = config.autoMode ?: "",
-            splitPosStr   = config.splitPosition ?: config.disorderPosition ?: "1",
-            oobPosStr     = config.oobPosition ?: "",
-            tlsRecStr     = config.tlsRec ?: "",
-            modHttpStr    = config.modHttp ?: "",
-            udpFakeCount  = config.udpFakeCount ?: 0,
-            protectPath   = if (protectServerOk) protectPath else "",
-            ipv6Enabled   = ipv6Enabled
+            socksPort         = config.socksPort,
+            splitPos          = splitPosNum,
+            disorder          = disorder,
+            fakeEnabled       = config.fakeEnabled,
+            fakeTtl           = config.fakeTtl,
+            dropSack          = config.dropSack,
+            autoMode          = config.autoMode ?: "",
+            splitPosStr       = config.splitPosition ?: config.disorderPosition ?: "1",
+            oobPosStr         = config.oobPosition ?: "",
+            tlsRecStr         = config.tlsRec ?: "",
+            modHttpStr        = config.modHttp ?: "",
+            udpFakeCount      = config.udpFakeCount ?: 0,
+            protectPath       = if (protectServerOk) protectPath else "",
+            ipv6Enabled       = ipv6Enabled,
+            decoyEnabled      = config.decoyEnabled,
+            deadHostsEnabled  = config.deadHostsEnabled,
+            selectiveBypass   = config.selectiveBypassEnabled,
+            autoBlacklistPath = autoBlacklistPath
         )
         if (ciadpiResult < 0) {
             Log.e(TAG, "ciadpi failed to start (rc=$ciadpiResult)")
+            LocalDohServer.stop()
             return false
         }
 
-        // Шаг 2: запускаем tun2socks — форвардинг TUN → SOCKS5.
-        // IPv6 netif: должен быть из той же /64, что addAddress() в
-        // BypassVpnService (fd00:1:fd00:1:fd00:1:fd00:1/64) — виртуальный
-        // роутер .2, клиент .1. Без этого lwIP дропает все IPv6-пакеты.
-        //
-        // v3.7.18 CIS-MAX: ipv6Enabled приходит от Ipv6Connectivity.hasRealIpv6()
-        // (проверено ДО establish(), пока обычная сеть ещё доступна). Если
-        // false — реального IPv6-маршрута у оператора нет (диагностика
-        // v3.7.17 показала errno=101 ENETUNREACH на ВСЕХ connect() к
-        // реальным сайтам по IPv6) — не сообщаем tun2socks IPv6-адрес
-        // вообще, чтобы Chrome не тратил время на заведомо мёртвый путь.
+        // Step 2: Start tun2socks (TUN -> SOCKS5 + UDP:53 -> LocalDohServer)
         val tun2socksResult = tun2socksStart(
-            tunFd      = tunFd,
-            socksPort  = config.socksPort,
-            tunAddr    = "10.0.0.2",
-            tunGw      = "10.0.0.1",
-            tunPrefix  = 24,
-            tunIp6Addr = "fd00:1:fd00:1:fd00:1:fd00:2",
-            ipv6Enabled = ipv6Enabled
+            tunFd        = tunFd,
+            socksPort    = config.socksPort,
+            tunAddr      = "10.0.0.2",
+            tunGw        = "10.0.0.1",
+            tunPrefix    = 24,
+            tunIp6Addr   = "fd00:1:fd00:1:fd00:1:fd00:2",
+            ipv6Enabled  = ipv6Enabled,
+            localDohPort = localDohPort
         )
         if (tun2socksResult < 0) {
             Log.e(TAG, "tun2socks failed to start (rc=$tun2socksResult)")
             try { ciadpiStop() } catch (_: Exception) {}
+            LocalDohServer.stop()
             return false
         }
 
-        Log.i(TAG, "Native engine started: tun2socks + ciadpi chain active")
+        Log.i(TAG, "Native engine v4.0 active: tun2socks(doh=$localDohPort) + ciadpi")
         return true
     }
 
-    /**
-     * Возвращает true, если приложение собрано с реальным badvpn
-     * (не stub-режим) — т.е. tun2socks действительно форвардит пакеты.
-     */
+    fun setActiveDecoySni(sni: String) {
+        if (!nativeLibsLoaded || sni.isBlank()) return
+        try {
+            ciadpiSetDecoySni(sni)
+        } catch (e: Exception) {
+            Log.w(TAG, "setActiveDecoySni failed: ${e.message}")
+        }
+    }
+
+    fun getNativeStats(): NativeStats? {
+        if (!nativeLibsLoaded) return null
+        return try {
+            val raw = ciadpiGetStats() ?: return null
+            if (raw.size < 12) return null
+            NativeStats(
+                totalConns         = raw[0],
+                activeConns        = raw[1],
+                desyncConns        = raw[2],
+                directConns        = raw[3],
+                decoyConns         = raw[4],
+                decoyOk            = raw[5],
+                autoReconnCount    = raw[6],
+                deadHostsSkipped   = raw[7],
+                errorConns         = raw[8],
+                bytesIn            = raw[9],
+                bytesOut           = raw[10],
+                autoBlacklistAdded = raw[11]
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     external fun isNativeTun2socksBuilt(): Boolean
 
-    /**
-     * Останавливает tun2socks, затем ciadpi, затем ProtectSocketServer.
-     */
     fun stop() {
         if (!nativeLibsLoaded) return
         Log.i(TAG, "Stopping native engine")
         try { tun2socksStop() } catch (e: Exception) { Log.w(TAG, "tun2socksStop error", e) }
         try { ciadpiStop() } catch (e: Exception) { Log.w(TAG, "ciadpiStop error", e) }
+        try { LocalDohServer.stop() } catch (e: Exception) { Log.w(TAG, "LocalDohServer stop error", e) }
         try { ProtectSocketServer.stop() } catch (e: Exception) { Log.w(TAG, "ProtectSocketServer stop error", e) }
         Log.i(TAG, "Native engine stopped")
     }
 
-    // ── JNI-объявления: ciadpi ────────────────────────────────────────
+    // ── JNI declarations: ciadpi ──────────────────────────────────────
 
     private external fun ciadpiStart(
-        socksPort:     Int,
-        splitPos:      Int,
-        disorder:      Int,
-        fakeEnabled:   Boolean,
-        fakeTtl:       Int,
-        dropSack:      Boolean,
-        autoMode:      String,
-        splitPosStr:   String,
-        oobPosStr:     String,
-        tlsRecStr:     String,
-        modHttpStr:    String,
-        udpFakeCount:  Int,
-        protectPath:   String,
-        ipv6Enabled:   Boolean
+        socksPort:         Int,
+        splitPos:          Int,
+        disorder:          Int,
+        fakeEnabled:       Boolean,
+        fakeTtl:           Int,
+        dropSack:          Boolean,
+        autoMode:          String,
+        splitPosStr:       String,
+        oobPosStr:         String,
+        tlsRecStr:         String,
+        modHttpStr:        String,
+        udpFakeCount:      Int,
+        protectPath:       String,
+        ipv6Enabled:       Boolean,
+        decoyEnabled:      Boolean,
+        deadHostsEnabled:  Boolean,
+        selectiveBypass:   Boolean,
+        autoBlacklistPath: String
     ): Int
 
     private external fun ciadpiStop()
+
+    private external fun ciadpiSetDecoySni(sni: String)
+
+    private external fun ciadpiGetStats(): LongArray?
 
     @Suppress("unused")
     private external fun ciadpiVersion(): String
@@ -220,16 +241,17 @@ object ProxyEngine {
 
     private external fun installCrashHandlerTun2socks(logPath: String)
 
-    // ── JNI-объявления: tun2socks ─────────────────────────────────────
+    // ── JNI declarations: tun2socks ───────────────────────────────────
 
     private external fun tun2socksStart(
-        tunFd:     Int,
-        socksPort: Int,
-        tunAddr:   String,
-        tunGw:     String,
-        tunPrefix: Int,
-        tunIp6Addr: String,
-        ipv6Enabled: Boolean
+        tunFd:        Int,
+        socksPort:    Int,
+        tunAddr:      String,
+        tunGw:        String,
+        tunPrefix:    Int,
+        tunIp6Addr:   String,
+        ipv6Enabled:  Boolean,
+        localDohPort: Int
     ): Int
 
     private external fun tun2socksStop()

@@ -19,6 +19,10 @@
 #include "params.h"
 #include "desync.h"
 #include "packets.h"
+#include "byedpi_stats.h"
+#include "dead_hosts.h"
+#include "decoy_conn.h"
+#include "auto_blacklist.h"
 
 /* SOCKS5 minimal definitions needed by on_socks_recv / on_socks_conn.
  * Full definitions live in proxy.c; we only need the struct and constants here. */
@@ -281,6 +285,9 @@ int on_trigger(int type, struct poolhd *pool,
     struct elem_i *cache = cache_add(&val->addr, &lav->host, lav->host_len);
     if (!cache) { return -1; }
     lav->dp->fail_count++;
+    if (lav->dp->is_direct_group) {
+        lav->direct_failed = true;
+    }
     lav->dp_mask |= lav->dp->bit;
     lav->detect = type;
     uint64_t uncheked = lav->dp_mask;
@@ -298,6 +305,7 @@ int on_trigger(int type, struct poolhd *pool,
     }
     if (!(lav->dp->bit & cache->dp_mask)) {
         if (next && (next->auto_level & AUTO_SORT) &&
+                !lav->dp->is_direct_group && !next->is_direct_group &&
                 lav->dp->pri > next->pri &&
                 !(lav->dp->bit & uncheked)) {
             swop_groups(lav->dp, next);
@@ -306,6 +314,14 @@ int on_trigger(int type, struct poolhd *pool,
     }
     if (!next) {
         LOG(LOG_S, "unreach ip: %s\n", ADDR_STR);
+        byedpi_stat_add(STAT_ERROR_CONNS, 1);
+        if (params.dead_hosts_enabled && lav->host) {
+            bool marked = dead_hosts_record_failure(lav->host, lav->host_len);
+            if (marked) {
+                LOG(LOG_E, "dead_hosts: skipping %.*s for %lld ms\n",
+                    lav->host_len, lav->host, (long long)DEAD_HOST_TTL_MS);
+            }
+        }
         cache->dp_mask = 0;
         cache->detect  = 0;
         cache->dp      = params.dp;
@@ -316,6 +332,7 @@ int on_trigger(int type, struct poolhd *pool,
     cache->detect   = lav->detect;
     cache->dp       = dp;
     if (!(next->auto_level & AUTO_NORECONN) && can_reconn) {
+        byedpi_stat_add(STAT_AUTO_RECONN, 1);
         return reconnect(pool, val);
     }
     return -1;
@@ -355,7 +372,7 @@ static int on_response(struct poolhd *pool, struct eval *val,
         const char *resp, ssize_t sn) {
     struct desync_params *dp = params.dp;
     char *req = val->pair->sq_buff->data;
-    ssize_t qn = val->pair->sq_buff->size;
+    ssize_t qn = val->pair->sq_buff->lock;
     val->pair->dp_mask |= val->pair->dp->bit;
     for (; dp; dp = dp->next) {
         if (dp->bit & val->pair->dp_mask) { continue; }
@@ -475,15 +492,60 @@ int connect_hook(struct poolhd *pool, struct eval *val,
     struct desync_params *dp = find_dp(val, 0, 0, dst);
     if (!dp) { LOG(LOG_E, "drop connection\n"); return -1; }
     val->dp = dp;
-    if ((dp->hosts || dp->proto) && !val->buff && params.delay_conn) {
+
+    /* VPN_KBZMAX v4.0: For client-speaks-first ports (HTTPS 443/8443, HTTP 80),
+     * delay upstream connect until we read ClientHello/HTTP request so we can
+     * inspect SNI for DeadHosts, selective bypass, and same-port decoy. */
+    uint16_t dport = ntohs(dst->in.sin_port);
+    bool client_speaks_first = (dport == 443 || dport == 80 || dport == 8443);
+    bool need_early_sni = (dp->hosts || dp->proto ||
+                           params.selective_bypass ||
+                           params.decoy_enabled ||
+                           params.dead_hosts_enabled);
+    if (client_speaks_first && need_early_sni &&
+            !val->buff && params.delay_conn && !val->s5_replied) {
         if (resp_error(val->fd, 0, val->flag) < 0) {
             uniperror("send");
             return -1;
         }
+        val->s5_replied = true;
         val->cb   = &recv_and_connect;
         val->addr = *dst;
         return 0;
     }
+
+    if (val->buff && val->buff->lock > 0) {
+        save_hostname(val, val->buff->data, val->buff->lock);
+    }
+
+    /* Stage 4: DeadHosts circuit breaker for unresponsive *.googlevideo.com */
+    if (params.dead_hosts_enabled && val->host &&
+            dead_hosts_is_dead(val->host, val->host_len)) {
+        byedpi_stat_add(STAT_DEAD_SKIPPED, 1);
+        LOG(LOG_S, "dead_hosts: refused %.*s\n", val->host_len, val->host);
+        return -1;
+    }
+
+    /* Stage 5: Selective bypass — if Group 0 is direct pass-through, skip it
+     * immediately for known/auto-learned blocked domains and limited hosting IPs. */
+    bool is_blocked_host = (val->host && auto_bl_contains(val->host, val->host_len));
+    bool is_limited_ip   = decoy_is_limited_ip(dst);
+    if (params.selective_bypass && dp->is_direct_group &&
+            (is_blocked_host || is_limited_ip) && dp->next) {
+        val->dp_mask |= dp->bit;
+        dp = dp->next;
+        val->dp = dp;
+    }
+
+    /* Stage 3: Non-blocking same-source-port TCP decoy against ~16 KB TSPU freeze */
+    if (!val->decoy_tried && next == &on_connect &&
+            decoy_should_use(dst, val->host, val->host_len, is_blocked_host)) {
+        if (decoy_start(pool, val, dst) == 0) {
+            return 0;
+        }
+        /* Fall through to normal direct connect if decoy socket failed to start. */
+    }
+
     if (dp->out_type) {
         int e = create_conn(pool, val, &dp->out_addr,
             dp->out_type == MODE_SOCKS5 ? &on_socks_conn : next);
@@ -504,6 +566,11 @@ static int setup_conn(struct eval *client,
     save_hostname(client, buffer, n);
     client->mark = is_tls_chello(buffer, n);
     client->dp = dp;
+    if (dp->is_direct_group) {
+        byedpi_stat_add(STAT_DIRECT_CONNS, 1);
+    } else {
+        byedpi_stat_add(STAT_DESYNC_CONNS, 1);
+    }
     if (params.timeout && set_timeout(client->pair->fd, params.timeout)) {
         return -1;
     }
@@ -517,6 +584,13 @@ static int cancel_setup(struct eval *remote) {
 }
 
 static int handle_err(struct poolhd *pool, struct eval *val, int e) {
+    if (val->flag == FLAG_CONN && val->pair) {
+        LOG(LOG_E, "conn err=%d host=%.*s recv=%zdB\n",
+            e,
+            val->pair->host ? val->pair->host_len : 1,
+            val->pair->host ? val->pair->host : "-",
+            val->recv_count);
+    }
     switch (e) {
     case ECONNRESET:
     case ECONNREFUSED:
@@ -540,7 +614,7 @@ ssize_t tcp_send_hook(struct poolhd *pool, struct eval *remote,
             return -1;
         }
         int r = client->round_count;
-        if (!check_round(client->dp->rounds, r)) {
+        if (client->dp->is_direct_group || !check_round(client->dp->rounds, r)) {
             skip = 1;
         } else {
             LOG(LOG_S, "desync TCP: group=%d, round=%d, fd=%d\n",
@@ -556,6 +630,9 @@ ssize_t tcp_send_hook(struct poolhd *pool, struct eval *remote,
         uniperror("send");
         return handle_err(pool, remote, get_e());
     }
+    if (remote->flag == FLAG_CONN && sn > 0) {
+        byedpi_stat_add(STAT_BYTES_OUT, (uint64_t)sn);
+    }
     remote->pair->round_sent += sn;
     return sn;
 }
@@ -570,6 +647,9 @@ ssize_t tcp_recv_hook(struct poolhd *pool, struct eval *val,
         return handle_err(pool, val, get_e());
     }
     val->recv_count += n;
+    if (val->flag == FLAG_CONN) {
+        byedpi_stat_add(STAT_BYTES_IN, (uint64_t)n);
+    }
     if (val->round_sent == 0) {
         val->round_count++;
         if (val->pair) {
@@ -599,6 +679,21 @@ ssize_t tcp_recv_hook(struct poolhd *pool, struct eval *val,
         if (val->pair->sq_buff) {
             if (on_response(pool, val, buff->data, n) == 0) { return 0; }
             free_first_req(pool, val->pair);
+        }
+        /* First accepted server response on this connection:
+         * 1. Record network liveness & clear any DeadHosts failure streak.
+         * 2. If direct Group 0 failed and desync succeeded, persist the domain
+         *    into auto_blacklist so future visits bypass direct trial immediately. */
+        if (!val->pair->response_seen) {
+            val->pair->response_seen = true;
+            if (params.dead_hosts_enabled) {
+                dead_hosts_record_success(val->pair->host, val->pair->host_len);
+            }
+            if (params.selective_bypass && val->pair->direct_failed &&
+                    val->pair->dp && !val->pair->dp->is_direct_group &&
+                    val->pair->host) {
+                auto_bl_add(val->pair->host, val->pair->host_len);
+            }
         }
     } else if (params.auto_reconnect &&
                (val->sq_buff || val->recv_count == n)) {

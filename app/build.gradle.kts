@@ -14,8 +14,8 @@ android {
         applicationId = "com.makskbz.myvpnproject"
         minSdk = 24
         targetSdk = 35
-        versionCode = 41
-        versionName = "3.9.1-fix-decoy-ssl-cast-build"
+        versionCode = 42
+        versionName = "4.0.0-cis-max"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
 

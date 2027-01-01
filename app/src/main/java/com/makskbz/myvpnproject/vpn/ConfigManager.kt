@@ -26,11 +26,14 @@ data class BypassConfig(
     val autoMode: String? = null,
     val udpFakeCount: Int? = null,
     val allowedApps: List<String> = emptyList(),
-    // v3.6: перехватывать UDP:53 (plain DNS) на уровне TUN и отвечать
-    // через DoH — так запрос никогда не выходит на провайдера в открытом
-    // виде, даже если приложение игнорирует системный DNS и стучится
-    // напрямую в 8.8.8.8:53/77.88.8.8:53 и т.п.
-    val dnsInterceptEnabled: Boolean = true
+    // v3.6/v4.0: перехватывать UDP:53 на уровне tun2socks и резолвить через RFC 8484 DoH
+    val dnsInterceptEnabled: Boolean = true,
+    // v4.0: same-source-port TCP decoy против ~16 КБ заморозки ТСПУ (Cloudflare/Hetzner/DO/OVH)
+    val decoyEnabled: Boolean = true,
+    // v4.0: DeadHosts circuit-breaker для зависших видеосерверов YouTube (*.googlevideo.com)
+    val deadHostsEnabled: Boolean = true,
+    // v4.0: избирательный обход (незаблокированные сайты напрямую + пассивный авто-блэклист)
+    val selectiveBypassEnabled: Boolean = true
 )
 
 /**
@@ -284,6 +287,9 @@ object ConfigManager {
         c.autoMode?.let { o.put("autoMode", it) }
         c.udpFakeCount?.let { o.put("udpFakeCount", it) }
         o.put("dnsInterceptEnabled", c.dnsInterceptEnabled)
+        o.put("decoyEnabled", c.decoyEnabled)
+        o.put("deadHostsEnabled", c.deadHostsEnabled)
+        o.put("selectiveBypassEnabled", c.selectiveBypassEnabled)
         val arr = org.json.JSONArray()
         c.allowedApps.forEach { arr.put(it) }
         o.put("allowedApps", arr)
@@ -311,7 +317,10 @@ object ConfigManager {
             autoMode         = o.optString("autoMode").ifEmpty { null },
             udpFakeCount     = if (o.has("udpFakeCount")) o.getInt("udpFakeCount") else null,
             allowedApps      = apps,
-            dnsInterceptEnabled = o.optBoolean("dnsInterceptEnabled", true)
+            dnsInterceptEnabled    = o.optBoolean("dnsInterceptEnabled", true),
+            decoyEnabled           = o.optBoolean("decoyEnabled", true),
+            deadHostsEnabled       = o.optBoolean("deadHostsEnabled", true),
+            selectiveBypassEnabled = o.optBoolean("selectiveBypassEnabled", true)
         )
     }
 
