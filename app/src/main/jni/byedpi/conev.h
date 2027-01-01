@@ -87,6 +87,16 @@ struct eval {
     const char *restore_orig;
     size_t restore_orig_len;
     unsigned int part_sent;
+    /* VPN_KBZMAX v4.0: per-connection flags for delay_conn, async same-port decoy,
+     * dead-host tracking, passive auto-blacklist learning, and active conn stats. */
+    bool  s5_replied;
+    bool  decoy_tried;
+    bool  decoy_active;
+    bool  direct_failed;
+    bool  response_seen;
+    bool  stat_counted;
+    union sockaddr_u decoy_local;
+    union sockaddr_u decoy_peer;
 };
 
 struct poolhd {

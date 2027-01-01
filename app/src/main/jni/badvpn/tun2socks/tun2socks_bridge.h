@@ -46,6 +46,7 @@ struct tun2socks_bridge_config {
     const char *netif_netmask;  /* напр. "255.255.255.0" */
     const char *netif_ip6addr;  /* напр. "fd00:1:fd00:1:fd00:1:fd00:2", может быть NULL */
     const char *socks_server_addr; /* напр. "127.0.0.1:1080" (ciadpi) */
+    int local_doh_port;            /* локальный UDP-порт LocalDohServer на 127.0.0.1 (0 = выкл) */
     Tun2SocksBridgeLogFunc log_func; /* может быть NULL -> лог отключён */
 };
 

@@ -26,11 +26,24 @@ data class BypassConfig(
     val autoMode: String? = null,
     val udpFakeCount: Int? = null,
     val allowedApps: List<String> = emptyList(),
-    // v3.6: перехватывать UDP:53 (plain DNS) на уровне TUN и отвечать
-    // через DoH — так запрос никогда не выходит на провайдера в открытом
-    // виде, даже если приложение игнорирует системный DNS и стучится
-    // напрямую в 8.8.8.8:53/77.88.8.8:53 и т.п.
-    val dnsInterceptEnabled: Boolean = true
+    // v3.6/v4.0: перехватывать UDP:53 на уровне tun2socks и резолвить через RFC 8484 DoH
+    val dnsInterceptEnabled: Boolean = true,
+    // v4.0: same-source-port TCP decoy против ~16 КБ заморозки ТСПУ (Cloudflare/Hetzner/DO/OVH)
+    val decoyEnabled: Boolean = true,
+    // v4.0: DeadHosts circuit-breaker для зависших видеосерверов YouTube (*.googlevideo.com)
+    val deadHostsEnabled: Boolean = true,
+    // v4.0: избирательный обход (незаблокированные сайты напрямую + пассивный авто-блэклист)
+    val selectiveBypassEnabled: Boolean = true,
+    // v4.5: исключать банки и госсервисы РФ/КЗ по умолчанию (защита от антифрода 210-ФЗ)
+    val excludeBankingApps: Boolean = true,
+    // v4.5: случайный локальный порт SOCKS5 вместо фиксированного 1080 (защита от сканеров)
+    val ephemeralSocksPort: Boolean = true,
+    // v4.5: автозапуск при загрузке устройства (по умолчанию выключен)
+    val autoStartOnBoot: Boolean = false,
+    // v4.5: встроенный локальный Telegram-ускоритель (MTProto -> WebSocket)
+    val telegramBridgeEnabled: Boolean = false,
+    // v4.5: опциональный домен Cloudflare Flexible SSL для резерва Telegram-моста
+    val telegramCfDomain: String = ""
 )
 
 /**
@@ -248,20 +261,62 @@ object ConfigManager {
 
     private const val PREFS_NAME = "myvpn_prefs"
     private const val PREF_KEY = "bypass_config_v3"
+    private const val BACKUP_FILE = "bypass_config_v4.json"
 
     fun loadConfig(context: Context): BypassConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val json = prefs.getString(PREF_KEY, null) ?: return PRESETS[0].config
+        val json = prefs.getString(PREF_KEY, null)
+            ?: readBackupJson(context)
+            ?: return PRESETS[0].config
         return try {
             fromJson(json)
         } catch (e: Exception) {
-            PRESETS[0].config
+            try {
+                readBackupJson(context)?.let { fromJson(it) } ?: PRESETS[0].config
+            } catch (_: Exception) {
+                PRESETS[0].config
+            }
         }
     }
 
     fun saveConfig(context: Context, config: BypassConfig) {
+        val json = toJson(config)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(PREF_KEY, toJson(config)).apply()
+        prefs.edit().putString(PREF_KEY, json).apply()
+        writeBackupJsonAtomic(context, json)
+    }
+
+    private fun readBackupJson(context: Context): String? {
+        val primary = java.io.File(context.filesDir, BACKUP_FILE)
+        val bak = java.io.File(context.filesDir, "$BACKUP_FILE.bak")
+        val target = when {
+            primary.exists() && primary.length() > 0 -> primary
+            bak.exists() && bak.length() > 0 -> bak
+            else -> return null
+        }
+        return try { target.readText(Charsets.UTF_8) } catch (_: Exception) { null }
+    }
+
+    private fun writeBackupJsonAtomic(context: Context, json: String) {
+        val target = java.io.File(context.filesDir, BACKUP_FILE)
+        val tmp = java.io.File(context.filesDir, "$BACKUP_FILE.tmp")
+        val bak = java.io.File(context.filesDir, "$BACKUP_FILE.bak")
+        try {
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(json.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (target.exists()) {
+                try { target.copyTo(bak, overwrite = true) } catch (_: Exception) {}
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            try { tmp.delete() } catch (_: Exception) {}
+        }
     }
 
     fun loadPreset(id: String): BypassConfig =
@@ -284,6 +339,14 @@ object ConfigManager {
         c.autoMode?.let { o.put("autoMode", it) }
         c.udpFakeCount?.let { o.put("udpFakeCount", it) }
         o.put("dnsInterceptEnabled", c.dnsInterceptEnabled)
+        o.put("decoyEnabled", c.decoyEnabled)
+        o.put("deadHostsEnabled", c.deadHostsEnabled)
+        o.put("selectiveBypassEnabled", c.selectiveBypassEnabled)
+        o.put("excludeBankingApps", c.excludeBankingApps)
+        o.put("ephemeralSocksPort", c.ephemeralSocksPort)
+        o.put("autoStartOnBoot", c.autoStartOnBoot)
+        o.put("telegramBridgeEnabled", c.telegramBridgeEnabled)
+        o.put("telegramCfDomain", c.telegramCfDomain)
         val arr = org.json.JSONArray()
         c.allowedApps.forEach { arr.put(it) }
         o.put("allowedApps", arr)
@@ -298,20 +361,28 @@ object ConfigManager {
             for (i in 0 until arr.length()) apps.add(arr.getString(i))
         }
         return BypassConfig(
-            presetName       = o.optString("presetName", "universal"),
-            socksPort        = o.optInt("socksPort", 1080),
-            splitPosition    = o.optString("splitPosition").ifEmpty { null },
-            disorderPosition = o.optString("disorderPosition").ifEmpty { null },
-            oobPosition      = o.optString("oobPosition").ifEmpty { null },
-            fakeEnabled      = o.optBoolean("fakeEnabled", false),
-            fakeTtl          = o.optInt("fakeTtl", 8),
-            dropSack         = o.optBoolean("dropSack", false),
-            tlsRec           = o.optString("tlsRec").ifEmpty { null },
-            modHttp          = o.optString("modHttp").ifEmpty { null },
-            autoMode         = o.optString("autoMode").ifEmpty { null },
-            udpFakeCount     = if (o.has("udpFakeCount")) o.getInt("udpFakeCount") else null,
-            allowedApps      = apps,
-            dnsInterceptEnabled = o.optBoolean("dnsInterceptEnabled", true)
+            presetName             = o.optString("presetName", "universal"),
+            socksPort              = o.optInt("socksPort", 1080),
+            splitPosition          = o.optString("splitPosition").ifEmpty { null },
+            disorderPosition       = o.optString("disorderPosition").ifEmpty { null },
+            oobPosition            = o.optString("oobPosition").ifEmpty { null },
+            fakeEnabled            = o.optBoolean("fakeEnabled", false),
+            fakeTtl                = o.optInt("fakeTtl", 8),
+            dropSack               = o.optBoolean("dropSack", false),
+            tlsRec                 = o.optString("tlsRec").ifEmpty { null },
+            modHttp                = o.optString("modHttp").ifEmpty { null },
+            autoMode               = o.optString("autoMode").ifEmpty { null },
+            udpFakeCount           = if (o.has("udpFakeCount")) o.getInt("udpFakeCount") else null,
+            allowedApps            = apps,
+            dnsInterceptEnabled    = o.optBoolean("dnsInterceptEnabled", true),
+            decoyEnabled           = o.optBoolean("decoyEnabled", true),
+            deadHostsEnabled       = o.optBoolean("deadHostsEnabled", true),
+            selectiveBypassEnabled = o.optBoolean("selectiveBypassEnabled", true),
+            excludeBankingApps     = o.optBoolean("excludeBankingApps", true),
+            ephemeralSocksPort     = o.optBoolean("ephemeralSocksPort", true),
+            autoStartOnBoot        = o.optBoolean("autoStartOnBoot", false),
+            telegramBridgeEnabled  = o.optBoolean("telegramBridgeEnabled", false),
+            telegramCfDomain       = o.optString("telegramCfDomain", "")
         )
     }
 

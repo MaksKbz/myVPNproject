@@ -30,11 +30,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK 27
-        run: yes | sdkmanager "ndk;27.0.12077973" --sdk_root=$ANDROID_HOME
+      - name: Setup Android SDK, NDK 27 & CMake 3.22.1
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
+            "cmake;3.22.1"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -49,15 +58,40 @@ jobs:
         run: |
           # ndk.dir intentionally omitted: NDK path is resolved
           # exclusively via ndkVersion in build.gradle.kts to avoid CXX5106.
-          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace --no-daemon
+      - name: Configure Signing Keystore (Private Secret or Project Key)
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "SIGNING_STORE_PASSWORD=$SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using private release keystore from GitHub Secrets"
+          else
+            echo "Using deterministic project app/debug.keystore"
+          fi
+
+      - name: Run Unit Tests & Build Debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace --no-daemon
+
+      - name: Verify APK Signing Certificate
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: myVPNproject-debug-v3.3.0-native
+          name: VPN_KBZMAX-debug-v4.5.0
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
@@ -66,14 +100,11 @@ jobs:
         if: github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v3.3.0-native"
-          name: "Release v3.3.0-native"
+          tag_name: "v4.5.0-cis-max"
+          name: "VPN_KBZMAX v4.5.0 CIS-MAX"
           body: |
-            ## myVPNproject v3.3.0-native
-            **Архитектура:** TUN → tun2socks (JNI) → SOCKS5 → ciadpi (JNI) → интернет
-            **Статус stub:** нативные библиотеки компилируются, JNI-мосты работают.
-            Реальный DPI-обход активируется после `git submodule add` byedpi + badvpn.
-            См. `NATIVE_ENGINE_SETUP.md` — полная инструкция.
+            ## VPN_KBZMAX v4.5.0 CIS-MAX
+            **Архитектура:** TUN → tun2socks (badvpn/lwIP + UDP:53 RFC 8484 ECS DoH) → ephemeral SOCKS5 → ciadpi (PQ ClientHello reassembly, multi-group auto-reconnect, same-port TCP decoy incl. Vultr/Contabo/Melbicom, DeadHosts, atomic fsync auto-blacklist) + встроенный Telegram MTProto→WebSocket мост + диагностика сети + защита банков 210-ФЗ.
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

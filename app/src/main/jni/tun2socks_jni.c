@@ -36,6 +36,7 @@ typedef struct {
     char tun_ip6addr[64];// "fd00:1:fd00:1:fd00:1:fd00:2", может быть пустым
     int  tun_prefix;
     int  mtu;
+    int  local_doh_port; // v4.0: локальный UDP-порт LocalDohServer на 127.0.0.1
 } Tun2SocksConfig;
 
 static volatile int    g_running = 0;
@@ -57,14 +58,10 @@ static void tun2socks_log_adapter(int channel, int level, const char *msg) {
 #endif
 
 static void* tun2socks_thread(void* arg) {
-    // v3.7.4 CIS-MAX: sigaltstack() привязан к потоку, не к процессу —
-    // без этого вызова краш из-за переполнения стека ИМЕННО в этом
-    // потоке (весьма вероятно для lwIP/badvpn с их глубоко вложенными
-    // вызовами и локальными буферами) остался бы незамеченным.
     crash_handler_install_altstack_current_thread();
 
-    LOGI("tun2socks thread started: tun_fd=%d socks_port=%d addr=%s mtu=%d",
-         g_config.tun_fd, g_config.socks_port, g_config.tun_addr, g_config.mtu);
+    LOGI("tun2socks thread started: tun_fd=%d socks_port=%d doh_port=%d addr=%s mtu=%d",
+         g_config.tun_fd, g_config.socks_port, g_config.local_doh_port, g_config.tun_addr, g_config.mtu);
     crash_log_checkpoint("tun2socks_thread: entered");
 
 #ifdef BADVPN_AVAILABLE
@@ -75,22 +72,18 @@ static void* tun2socks_thread(void* arg) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.tun_fd = g_config.tun_fd;
     cfg.mtu = g_config.mtu > 0 ? g_config.mtu : 1500;
-    cfg.netif_ipaddr = g_config.tun_gw;      // виртуальный роутер внутри TUN
+    cfg.netif_ipaddr = g_config.tun_gw;
     cfg.netif_netmask = "255.255.255.0";
     cfg.netif_ip6addr = g_config.tun_ip6addr[0] ? g_config.tun_ip6addr : NULL;
     cfg.socks_server_addr = socks_addr_buf;
+    cfg.local_doh_port = g_config.local_doh_port;
     cfg.log_func = tun2socks_log_adapter;
 
     crash_log_checkpoint("tun2socks_thread: calling tun2socks_bridge_run");
-    // Блокирует до tun2socks_bridge_stop() из другого потока.
     int rc = tun2socks_bridge_run(&cfg);
     LOGI("tun2socks_bridge_run returned %d", rc);
     crash_log_checkpoint("tun2socks_thread: tun2socks_bridge_run returned");
 #else
-    // Fallback-заглушка: используется только если badvpn submodule
-    // отсутствует на этапе сборки (BADVPN_AVAILABLE не определён в
-    // CMakeLists.txt) — тогда tun2socks недоступен, но остальная
-    // цепочка (ciadpi SOCKS5) продолжает работать вхолостую.
     LOGE("BADVPN_AVAILABLE not defined at build time — tun2socks stub mode");
     while (g_running) {
         struct timespec ts = {0, 50000000};
@@ -113,7 +106,8 @@ Java_com_makskbz_myvpnproject_vpn_ProxyEngine_tun2socksStart(
         jstring tunGw,
         jint    tunPrefix,
         jstring tunIp6Addr,
-        jboolean ipv6Enabled)
+        jboolean ipv6Enabled,
+        jint    localDohPort)
 {
     if (g_running) {
         LOGI("tun2socks already running");
@@ -121,13 +115,11 @@ Java_com_makskbz_myvpnproject_vpn_ProxyEngine_tun2socksStart(
     }
 
     memset(&g_config, 0, sizeof(g_config));
-    g_config.tun_fd     = (int)tunFd;
-    g_config.socks_port = (int)socksPort;
-    g_config.tun_prefix = (int)tunPrefix;
-    // MTU must match VpnService.Builder.setMtu() (1400) — if BTap MTU is
-    // larger than the real TUN MTU, oversized packets get silently dropped
-    // by the kernel and sites hang mid-handshake.
-    g_config.mtu        = 1400;
+    g_config.tun_fd         = (int)tunFd;
+    g_config.socks_port     = (int)socksPort;
+    g_config.tun_prefix     = (int)tunPrefix;
+    g_config.mtu            = 1400;
+    g_config.local_doh_port = (int)localDohPort;
 
     const char* addr = (*env)->GetStringUTFChars(env, tunAddr, NULL);
     if (addr) {
@@ -139,19 +131,6 @@ Java_com_makskbz_myvpnproject_vpn_ProxyEngine_tun2socksStart(
         strncpy(g_config.tun_gw, gw, sizeof(g_config.tun_gw) - 1);
         (*env)->ReleaseStringUTFChars(env, tunGw, gw);
     }
-    // v3.7.14: IPv6 netif address — required for lwIP to accept IPv6 TCP/UDP.
-    // Without this, Chrome Happy-Eyeballs to Cloudflare (meduza.io etc.)
-    // prefers AAAA, the SYN never gets a response from tun2socks, and the
-    // page shows "site unavailable" even though IPv4 path would work.
-    //
-    // v3.7.18 CIS-MAX: КРИТИЧЕСКОЕ уточнение — диагностика (v3.7.17)
-    // показала, что на реальном устройстве ВСЕ connect() к реальным сайтам
-    // шли по IPv6 и проваливались с errno=101 (ENETUNREACH) — оператор
-    // IPv4-only, реального IPv6-маршрута нет. Если Kotlin-сторона явно
-    // передаёт ipv6Enabled=false (Ipv6Connectivity.hasRealIpv6() вернул
-    // false), НЕ устанавливаем IPv6 netif вообще — тогда lwIP не будет
-    // отвечать на IPv6-пакеты из TUN, и Chrome/Android быстро откатятся на
-    // IPv4 вместо того чтобы ждать мёртвый IPv6-путь.
     if (ipv6Enabled) {
         if (tunIp6Addr) {
             const char* ip6 = (*env)->GetStringUTFChars(env, tunIp6Addr, NULL);
@@ -160,7 +139,6 @@ Java_com_makskbz_myvpnproject_vpn_ProxyEngine_tun2socksStart(
                 (*env)->ReleaseStringUTFChars(env, tunIp6Addr, ip6);
             }
         }
-        // Fallback if Kotlin forgot to pass it (but did request ipv6Enabled).
         if (g_config.tun_ip6addr[0] == '\0') {
             strncpy(g_config.tun_ip6addr, "fd00:1:fd00:1:fd00:1:fd00:2",
                     sizeof(g_config.tun_ip6addr) - 1);
@@ -180,8 +158,8 @@ Java_com_makskbz_myvpnproject_vpn_ProxyEngine_tun2socksStart(
         g_running = 0;
         return -1;
     }
-    LOGI("tun2socks started: tun_fd=%d → SOCKS5 127.0.0.1:%d ip6=%s mtu=%d",
-         g_config.tun_fd, g_config.socks_port, g_config.tun_ip6addr, g_config.mtu);
+    LOGI("tun2socks started: tun_fd=%d -> SOCKS5 127.0.0.1:%d doh_port=%d ip6=%s mtu=%d",
+         g_config.tun_fd, g_config.socks_port, g_config.local_doh_port, g_config.tun_ip6addr, g_config.mtu);
     return 0;
 }
 

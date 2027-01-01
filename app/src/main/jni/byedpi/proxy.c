@@ -11,6 +11,7 @@
 #include "extend.h"
 #include "error.h"
 #include "packets.h"
+#include "byedpi_stats.h"
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -37,6 +38,7 @@ extern int accept4(int, struct sockaddr *__restrict, socklen_t *__restrict, int)
 #endif
 
 int server_fd;
+struct byedpi_stats g_byedpi_stats;
 
 static void on_cancel(int sig) {
     shutdown(server_fd, SHUT_RDWR);
@@ -316,7 +318,29 @@ static int tls_get_addr(
     return 0;
 }
 
-static int remote_sock(union sockaddr_u *dst, int type) {
+static bool is_own_socks_addr(const union sockaddr_u *dst) {
+    if (!params.laddr.in.sin_port || !dst) return false;
+    uint16_t dport = (dst->sa.sa_family == AF_INET6)
+        ? dst->in6.sin6_port : dst->in.sin_port;
+    if (dport != params.laddr.in.sin_port) return false;
+
+    if (dst->sa.sa_family == AF_INET) {
+        uint32_t ip = ntohl(dst->in.sin_addr.s_addr);
+        return (ip >> 24) == 127; /* 127.0.0.0/8 */
+    }
+    if (dst->sa.sa_family == AF_INET6) {
+        if (IN6_IS_ADDR_LOOPBACK(&dst->in6.sin6_addr)) return true;
+        static const uint8_t v4m[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (memcmp(dst->in6.sin6_addr.s6_addr, v4m, 12) == 0 &&
+            dst->in6.sin6_addr.s6_addr[12] == 127) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int remote_sock_bound(union sockaddr_u *dst, int type,
+                             const union sockaddr_u *local_bind) {
     if (params.baddr.sa.sa_family == AF_INET6) {
         map_fix(dst, 6);
     } else {
@@ -333,15 +357,6 @@ static int remote_sock(union sockaddr_u *dst, int type) {
     }
     if (socket_mod(sfd) < 0) {
 #ifdef ANDROID_APP
-        /* v3.7.17 CIS-MAX: КРИТИЧЕСКАЯ диагностика — если socket_mod()
-         * (protect() через AF_UNIX-мост, см. extend.c) не срабатывает,
-         * remote_sock() тихо возвращает -1, и ВООБЩЕ ЛЮБОЕ исходящее
-         * соединение (TCP к реальному серверу) молча проваливается ещё
-         * ДО попытки connect(). Раньше это было видно только в logcat
-         * (uniperror() внутри protect()), недоступном пользователю без
-         * adb — checkpoint-лог показывал только "SOCKS5 client accepted"
-         * (успешный accept ОТ Chrome), создавая ложное впечатление, что
-         * всё работает, хотя каждое соединение тут же обрывалось. */
         {
             extern void crash_log_checkpoint(const char *tag);
             crash_log_checkpoint("ciadpi: socket_mod/protect FAILED — outbound conn dropped");
@@ -359,19 +374,47 @@ static int remote_sock(union sockaddr_u *dst, int type) {
             return -1;
         }
     }
-    if (bind(sfd, (struct sockaddr *)&params.baddr,
-            SA_SIZE(&params.baddr)) < 0) {
-        uniperror("bind");
-        close(sfd);
-        return -1;
+    if (local_bind) {
+        int yes = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, (char *)&yes, sizeof(yes));
+#ifdef SO_REUSEPORT
+        setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT, (char *)&yes, sizeof(yes));
+#endif
+        union sockaddr_u b = *local_bind;
+        if (dst->sa.sa_family == AF_INET6) {
+            map_fix(&b, 6);
+        } else {
+            map_fix(&b, 0);
+        }
+        if (bind(sfd, &b.sa, SA_SIZE(&b)) < 0) {
+            uniperror("bind(local_bind)");
+            close(sfd);
+            return -1;
+        }
+    } else {
+        if (bind(sfd, (struct sockaddr *)&params.baddr,
+                SA_SIZE(&params.baddr)) < 0) {
+            uniperror("bind");
+            close(sfd);
+            return -1;
+        }
     }
     return sfd;
 }
 
-int create_conn(struct poolhd *pool, struct eval *val,
-        const union sockaddr_u *dst, evcb_t next) {
+static int remote_sock(union sockaddr_u *dst, int type) {
+    return remote_sock_bound(dst, type, NULL);
+}
+
+int create_conn_bound(struct poolhd *pool, struct eval *val,
+        const union sockaddr_u *dst, const union sockaddr_u *local_bind,
+        evcb_t next) {
+    if (is_own_socks_addr(dst)) {
+        LOG(LOG_E, "refused recursive connection to own SOCKS5 port\n");
+        return -1;
+    }
     union sockaddr_u addr = *dst;
-    int sfd = remote_sock(&addr, SOCK_STREAM);
+    int sfd = remote_sock_bound(&addr, SOCK_STREAM, local_bind);
     if (sfd < 0) {
         return -1;
     }
@@ -407,14 +450,6 @@ int create_conn(struct poolhd *pool, struct eval *val,
     }
     int status = connect(sfd, &addr.sa, SA_SIZE(&addr));
 #ifdef ANDROID_APP
-    /* v3.7.17 CIS-MAX: главная недостающая точка диагностики — реальный
-     * TCP connect() к серверу назначения (meduza.io и т.д.). До этого
-     * checkpoint-лог видел только "SOCKS5 client accepted" (Chrome
-     * подключился к ЛОКАЛЬНОМУ SOCKS5 127.0.0.1), но НИЧЕГО о том, дошёл
-     * ли трафик до реального сервера в интернете — это две совершенно
-     * разные вещи, и без этой строки невозможно отличить "DPI блокирует
-     * desync" от "соединение вообще не уходит с устройства" (например,
-     * из-за ошибки маршрутизации/protect на разных прошивках). */
     {
         extern void crash_log_checkpoint(const char *tag);
         char dbgbuf[160];
@@ -422,8 +457,9 @@ int create_conn(struct poolhd *pool, struct eval *val,
         int dbgn;
         if (status == 0 || get_e() == EINPROGRESS || get_e() == EAGAIN) {
             dbgn = snprintf(dbgbuf, sizeof(dbgbuf),
-                "ciadpi: connect() OK/INPROGRESS sfd=%d dst=%s:%d",
-                sfd, ADDR_STR, ntohs(dst->in.sin_port));
+                "ciadpi: connect() OK/INPROGRESS sfd=%d dst=%s:%d%s",
+                sfd, ADDR_STR, ntohs(dst->in.sin_port),
+                local_bind ? " [same-port]" : "");
         } else {
             dbgn = snprintf(dbgbuf, sizeof(dbgbuf),
                 "ciadpi: connect() FAILED sfd=%d dst=%s:%d errno=%d",
@@ -459,6 +495,11 @@ int create_conn(struct poolhd *pool, struct eval *val,
     pair->flag = FLAG_CONN;
     val->cb = &on_ignore;
     return 0;
+}
+
+int create_conn(struct poolhd *pool, struct eval *val,
+        const union sockaddr_u *dst, evcb_t next) {
+    return create_conn_bound(pool, val, dst, NULL, next);
 }
 
 static int udp_associate(struct poolhd *pool,
@@ -599,6 +640,9 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et) {
             continue;
         }
         rval->addr = client;
+        rval->stat_counted = true;
+        byedpi_stat_add(STAT_TOTAL_CONNS, 1);
+        byedpi_stat_add(STAT_ACTIVE_CONNS, 1);
 #ifdef ANDROID_APP
         /* v3.7.8 CIS-MAX: чекпоинт на каждое принятое SOCKS5-соединение —
          * помогает локализовать краш под реальной нагрузкой множества
@@ -879,9 +923,12 @@ int on_connect(struct poolhd *pool, struct eval *val, int et) {
     if (!error && val->pair->buff) {
         return on_tunnel(pool, val, et);
     }
-    if (resp_error(val->pair->fd, error, val->pair->flag) < 0) {
-        uniperror("send");
-        return -1;
+    if (!val->pair->s5_replied) {
+        val->pair->s5_replied = true;
+        if (resp_error(val->pair->fd, error, val->pair->flag) < 0) {
+            uniperror("send");
+            return -1;
+        }
     }
     return error ? -1 : 0;
 }
@@ -944,6 +991,7 @@ int run(const union sockaddr_u *srv) {
 #ifdef SIGHUP
     signal(SIGHUP, on_hup);
 #endif
+    params.laddr = *srv;
     int fd = listen_socket(srv);
     if (fd < 0) { return -1; }
     return start_event_loop(fd);

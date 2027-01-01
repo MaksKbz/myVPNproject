@@ -1,4 +1,5 @@
 #include "conev.h"
+#include "byedpi_stats.h"
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -80,6 +81,10 @@ void del_event(struct poolhd *pool, struct eval *val) {
     }
 #endif
     if (val->host) { free(val->host); val->host = 0; }
+    if (val->stat_counted) {
+        byedpi_stat_sub_clamped(STAT_ACTIVE_CONNS, 1);
+        val->stat_counted = false;
+    }
     close(val->fd);
     val->fd = -1;
     val->mod_iter = pool->iters;

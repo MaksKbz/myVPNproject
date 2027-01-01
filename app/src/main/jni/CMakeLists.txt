@@ -27,6 +27,9 @@ add_library(ciadpi_jni SHARED
     byedpi/packets.c
     byedpi/conev.c
     byedpi/mpool.c
+    byedpi/dead_hosts.c
+    byedpi/decoy_conn.c
+    byedpi/auto_blacklist.c
 )
 target_include_directories(ciadpi_jni PRIVATE
     ${CMAKE_SOURCE_DIR}
